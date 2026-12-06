@@ -273,31 +273,48 @@ jobs:
             pkg="$(printf '%s' "${pkg}" | tr -d '[:space:]')"
             [ -z "${pkg}" ] && continue
 
+            # 【坑】feeds install 生成的 package/feeds/<feed>/<pkg> 是符号链接
+            # （openwrt/scripts/feeds 用 ln -sf 创建），而 find 的 -type d 不匹配
+            # 符号链接，必须用 -xtype d（按链接目标判断类型），否则永远解析不到。
             target=""
             if [ -d "package/feeds" ]; then
-              # 用 find 而不是 ls -d 通配：包名里带特殊字符时 ls 会解析错，
-              # 而且 ls 的错误输出还会混进变量里。
-              target="$(find package/feeds -mindepth 2 -maxdepth 2 -type d -name "${pkg}" -print -quit 2>/dev/null || true)"
+              target="$(find package/feeds -mindepth 2 -maxdepth 2 -xtype d -name "${pkg}" -print -quit 2>/dev/null || true)"
             fi
             if [ -z "${target}" ] && [ -d "package/${pkg}" ]; then
               target="package/${pkg}"
             fi
-            if [ -z "${target}" ] && [ -d "feeds/${pkg}" ]; then
-              target="feeds/${pkg}"
+
+            # 【关键】OpenWrt 顶层 Makefile 会为每个包生成 package/<包名>/compile
+            # 这样的短路径目标，实测（旧版成功的 zerotier 流水线）直接可用。
+            # 所以这里先用短路径，短路径不行再用解析出来的真实路径兜底 ——
+            # 宁可多试一次，也不要因为路径猜测把本来能编的包判成失败。
+            candidates=("package/${pkg}")
+            if [ -n "${target}" ] && [ "${target}" != "package/${pkg}" ]; then
+              candidates+=("${target}")
             fi
 
-            if [ -z "${target}" ]; then
-              echo "::error::找不到编译目标 [${pkg}]，可能 feeds 安装失败或包名拼写有误"
-              echo "当前 package/feeds 下的内容："
-              find package/feeds -mindepth 1 -maxdepth 2 -type d -printf '%P\n' 2>/dev/null | sort | head -40 || true
-              exit 1
-            fi
-
-            echo "==> 编译 ${pkg}  路径=${target}"
+            echo "==> 编译 ${pkg}，候选路径：${candidates[*]}"
             # 多核优先；失败后用 -j1 V=s 重跑，把真正的错误行打出来
-            if ! make "${target}/compile" -j"$(nproc)"; then
-              echo "::warning::${pkg} 多核编译失败，改用 -j1 V=s 输出完整日志"
-              make "${target}/compile" -j1 V=s
+            ok=0
+            for cand in "${candidates[@]}"; do
+              if make "${cand}/compile" -j"$(nproc)"; then
+                ok=1
+                echo "==> ${pkg} 编译成功，使用路径 ${cand}"
+                break
+              fi
+              echo "::warning::${pkg} 用路径 ${cand} 多核编译失败，改用 -j1 V=s 输出完整日志"
+              if make "${cand}/compile" -j1 V=s; then
+                ok=1
+                echo "==> ${pkg} 编译成功（单线程），使用路径 ${cand}"
+                break
+              fi
+            done
+
+            if [ "${ok}" -ne 1 ]; then
+              echo "::error::编译目标 [${pkg}] 失败，已尝试全部候选路径"
+              echo "当前 package/feeds 下的内容："
+              find package/feeds -mindepth 1 -maxdepth 2 -xtype d -printf '%P\n' 2>/dev/null | sort | head -40 || true
+              exit 1
             fi
           done <<< "${COMPILE_TARGETS}"
 
