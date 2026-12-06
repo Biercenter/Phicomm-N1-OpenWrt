@@ -1,8 +1,19 @@
+# =============================================================================
+# 入口工作流：编译 luci-app-zerotier + zerotier 并发布为 Release
+# =============================================================================
+#
+# 【本文件只做三件事】
+#   1. 提供手动运行表单（inputs 与原版逐字一致）
+#   2. 声明 ZeroTier 特有的 feeds / defconfig / 编译目标
+#   3. 调用可复用工作流 build-plugin.yml
+# =============================================================================
+
 name: 编译 luci-app-zerotier
 
 on:
   workflow_dispatch:
     inputs:
+      # ── 以下四项与原版完全一致（名称、描述、默认值均未改动）──
       sdk_url:
         description: '🎯 OpenWrt SDK 下载链接 (.tar.zst)'
         required: true
@@ -27,92 +38,55 @@ on:
 permissions:
   contents: write
 
-env:
-  IMMORTAL_LUCI_REPO: "https://github.com/immortalwrt/luci.git"
-  IMMORTAL_PKG_REPO: "https://github.com/immortalwrt/packages.git"
-
 jobs:
   build:
-    name: Build ZeroTier (${{ inputs.arch_name }})
-    runs-on: ubuntu-24.04
+    uses: ./.github/workflows/build-plugin.yml
+    with:
+      plugin_name: 'ZeroTier'
 
-    steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
+      sdk_url: ${{ inputs.sdk_url }}
+      arch_name: ${{ inputs.arch_name }}
+      source_branch: ${{ inputs.source_branch }}
+      use_cache: ${{ inputs.use_cache }}
 
-      - name: Generate Tag Date
-        id: tag_date
-        run: echo "date=$(date +'%Y.%m.%d-%H%M')" >> $GITHUB_OUTPUT
+      feeds_conf: |
+        immortal_luci https://github.com/immortalwrt/luci.git
+        immortal_pkg https://github.com/immortalwrt/packages.git
 
-      - name: Install System Dependencies
-        env:
-          DEBIAN_FRONTEND: noninteractive
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential clang flex bison g++ gawk gcc-multilib g++-multilib gettext git libncurses5-dev libssl-dev python3-setuptools rsync swig unzip zlib1g-dev file wget curl zstd
+      # 精准安装：全量 -a 会把 immortalwrt 的整套 luci 灌进来，
+      # 与 SDK 自带的官方 luci 冲突，反而编译不过。这条保留原版做法。
+      feeds_install_cmd: |
+        ./scripts/feeds install luci-app-zerotier
+        ./scripts/feeds install zerotier
 
-      - name: Cache Downloaded Sources
-        if: ${{ inputs.use_cache }}
-        uses: actions/cache@v4
-        with:
-          path: sdk_dir/dl
-          key: ${{ runner.os }}-openwrt-dl-${{ inputs.arch_name }}-${{ hashFiles('**/*.yml') }}
-          restore-keys: |
-            ${{ runner.os }}-openwrt-dl-${{ inputs.arch_name }}-
+      # ── Defconfig ──
+      # 【修复】原版三行无效配置（与 passwall 同源问题）：
+      #   CONFIG_LUCI_LANG_zh_cn=y                     ← 拼写不存在
+      #   CONFIG_PACKAGE_luci-i18n-zerotier-zh-Hans=y   ← 包名不存在
+      #   CONFIG_PACKAGE_luci-i18n-zerotier-zh_Hans=y   ← 包名不存在
+      # 只保留真实存在的 zh-cn。
+      defconfig: |
+        CONFIG_LUCI_LANG_zh_Hans=y
+        CONFIG_PACKAGE_luci-i18n-zerotier-zh-cn=y
 
-      - name: Download and Extract OpenWrt SDK
-        run: |
-          echo "Downloading SDK..."
-          wget -q -O sdk.tar.zst "${{ inputs.sdk_url }}"
-          
-          echo "Extracting SDK..."
-          mkdir -p sdk_dir
-          # 【完美修复】直接铺平解压，无惧缓存目录干扰
-          tar -I zstd -xf sdk.tar.zst -C sdk_dir --strip-components=1
+      compile_targets: |
+        luci-app-zerotier
+        zerotier
 
-      - name: Add ImmortalWrt Feeds
-        working-directory: ./sdk_dir
-        run: |
-          echo "src-git immortal_luci ${{ env.IMMORTAL_LUCI_REPO }};${{ inputs.source_branch }}" >> feeds.conf.default
-          echo "src-git immortal_pkg ${{ env.IMMORTAL_PKG_REPO }};${{ inputs.source_branch }}" >> feeds.conf.default
+      collect_feeds: |
+        immortal_luci
+        immortal_pkg
 
-      - name: Update and Install Feeds
-        working-directory: ./sdk_dir
-        run: |
-          ./scripts/feeds update -a
-          # 精准安装，防止系统包冲突
-          ./scripts/feeds install luci-app-zerotier
-          ./scripts/feeds install zerotier
+      collect_prefixes: |
+        luci-app-zerotier
+        luci-i18n-zerotier
+        zerotier
 
-      - name: Generate Defconfig
-        working-directory: ./sdk_dir
-        run: |
-          echo "CONFIG_LUCI_LANG_zh_Hans=y" >> .config
-          echo "CONFIG_LUCI_LANG_zh_cn=y" >> .config
-          echo "CONFIG_PACKAGE_luci-i18n-zerotier-zh-cn=y" >> .config
-          echo "CONFIG_PACKAGE_luci-i18n-zerotier-zh-Hans=y" >> .config
-          echo "CONFIG_PACKAGE_luci-i18n-zerotier-zh_Hans=y" >> .config
-          make defconfig
+      release_body: |
+        ### 自动化编译结果
+        - **编译目标架构**: `${{ inputs.arch_name }}`
+        - **使用的 SDK**: `${{ inputs.sdk_url }}`
+        - **源码分支**: `${{ inputs.source_branch }} (ImmortalWrt)`
+        - *完美剔除官方冗余基础依赖，专为 ZeroTier 定制。*
 
-      - name: Compile luci-app-zerotier
-        working-directory: ./sdk_dir
-        run: |
-          make package/luci-app-zerotier/compile -j$(nproc) || make package/luci-app-zerotier/compile -j1 V=s
-
-      - name: Collect Custom APK Files
-        run: |
-          mkdir -p output_apk
-          find sdk_dir/bin/ -type f \( -path "*/immortal_luci/*" -o -path "*/immortal_pkg/*" \) -name "*.apk" -exec cp {} output_apk/ \;
-
-      - name: Upload to GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ZeroTier-${{ inputs.arch_name }}-${{ steps.tag_date.outputs.date }}
-          name: 🚀 ZeroTier (${{ inputs.arch_name }}) - ${{ steps.tag_date.outputs.date }}
-          files: output_apk/*.apk
-          body: |
-            ### 自动化编译结果
-            - **编译目标架构**: `${{ inputs.arch_name }}`
-            - **使用的 SDK**: `${{ inputs.sdk_url }}`
-            - **源码分支**: `${{ inputs.source_branch }} (ImmortalWrt)`
-            - *完美剔除官方冗余基础依赖，专为 ZeroTier 定制。*
+        > 固件构建（build-n1）会自动拉取本 Release 里最新的 apk，请勿随意删除。

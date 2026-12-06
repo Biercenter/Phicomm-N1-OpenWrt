@@ -1,8 +1,26 @@
+# =============================================================================
+# 入口工作流：编译 luci-app-ssr-plus（helloworld）并发布为 Release
+# =============================================================================
+#
+# 【本文件只做三件事】
+#   1. 提供手动运行表单（inputs 与原版逐字一致）
+#   2. 声明 SSR-Plus 特有的 feeds / 预处理 / defconfig / 编译目标
+#   3. 调用可复用工作流 build-plugin.yml
+#
+# 【与另外两个插件的两个特殊点】
+#   a) 需要把官方 packages feed 里的 golang 换成 sbwml/packages_lang_golang
+#      （xray-core / mihomo 需要更高版本的 Go 工具链），这一步放在 pre_build_script。
+#   b) defconfig 里 luci-app-ssr-plus 用 =m（编译成模块包）而不是 =y，
+#      这是原版做法，保留不动 —— 注意这里生成的是插件自己的 .config，
+#      不受固件构建 custom_config() 只认 =y 的限制。
+# =============================================================================
+
 name: 编译 luci-app-ssr-plus
 
 on:
   workflow_dispatch:
     inputs:
+      # ── 以下四项与原版完全一致（名称、描述、默认值均未改动）──
       sdk_url:
         description: '🎯 OpenWrt SDK 下载链接 (.tar.zst)'
         required: true
@@ -24,107 +42,78 @@ on:
         type: boolean
         default: true
 
+      # ── 新增（可选，带默认值，不影响原有使用习惯）──
+      golang_branch:
+        description: '🐹 packages_lang_golang 分支（留空使用 27.x）'
+        required: false
+        type: string
+        default: '27.x'
+
 permissions:
   contents: write
 
-env:
-  HELLOWORLD_REPO: "https://github.com/fw876/helloworld.git"
-
 jobs:
   build:
-    name: Build SSR-Plus (${{ inputs.arch_name }})
-    runs-on: ubuntu-24.04
+    uses: ./.github/workflows/build-plugin.yml
+    with:
+      plugin_name: 'SSR-Plus'
 
-    steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
+      sdk_url: ${{ inputs.sdk_url }}
+      arch_name: ${{ inputs.arch_name }}
+      source_branch: ${{ inputs.source_branch }}
+      use_cache: ${{ inputs.use_cache }}
 
-      - name: Generate Tag Date
-        id: tag_date
-        run: echo "date=$(date +'%Y.%m.%d-%H%M')" >> $GITHUB_OUTPUT
+      feeds_conf: |
+        helloworld https://github.com/fw876/helloworld.git
 
-      - name: Install System Dependencies
-        env:
-          DEBIAN_FRONTEND: noninteractive
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential clang flex bison g++ gawk gcc-multilib g++-multilib gettext git libncurses5-dev libssl-dev python3-setuptools rsync swig unzip zlib1g-dev file wget curl zstd
+      # 只强制安装 helloworld 这一个 feed（原版做法，避免官方包被覆盖）
+      feeds_install_cmd: './scripts/feeds install -a -f -p helloworld'
 
-      - name: Cache Downloaded Sources
-        if: ${{ inputs.use_cache }}
-        uses: actions/cache@v4
-        with:
-          path: sdk_dir/dl
-          key: ${{ runner.os }}-openwrt-dl-${{ inputs.arch_name }}-${{ hashFiles('**/*.yml') }}
-          restore-keys: |
-            ${{ runner.os }}-openwrt-dl-${{ inputs.arch_name }}-
+      # 【修复】原版在这里内联三行 shell：
+      #     rm -rf feeds/packages/lang/golang
+      #     git clone https://github.com/sbwml/packages_lang_golang -b 27.x feeds/packages/lang/golang
+      #   问题：① 没有 --depth 1，一个完整仓库要多拉几十 MB 历史；
+      #        ② 分支硬编码 27.x，想换版本必须改文件；
+      #        ③ clone 失败时原版会继续跑到编译阶段才报错，错误信息指向不明。
+      #   现在抽成脚本，分支由输入控制，失败即停并给出明确提示。
+      pre_build_script: |
+        bash "${GITHUB_WORKSPACE}/.github/scripts/ssr-plus-golang.sh" '${{ inputs.golang_branch }}'
 
-      - name: Download and Extract OpenWrt SDK
-        run: |
-          echo "Downloading SDK..."
-          wget -q -O sdk.tar.zst "${{ inputs.sdk_url }}"
-          
-          echo "Extracting SDK..."
-          rm -rf sdk_dir
-          mkdir -p sdk_dir
-          tar -I zstd -xf sdk.tar.zst -C sdk_dir --strip-components=1
+      defconfig: |
+        # CONFIG_ALL is not set
+        # CONFIG_ALL_KMODS is not set
+        # CONFIG_ALL_NONSHARED is not set
+        CONFIG_LUCI_LANG_zh_Hans=y
+        CONFIG_PACKAGE_luci-app-ssr-plus=m
+        CONFIG_PACKAGE_luci-i18n-ssr-plus-zh-cn=m
+        CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_NONE_V2RAY=n
+        CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Xray=y
+        CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Mihomo=y
+        CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_GeoData=y
+        CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_ShadowsocksR_Libev_Client=n
+        CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Http_Proxy=n
+        CONFIG_PACKAGE_mihomo=y
+        CONFIG_PACKAGE_xray-core=y
 
-      - name: Add SSR-Plus Feeds
-        working-directory: ./sdk_dir
-        run: |
-          echo "src-git helloworld ${{ env.HELLOWORLD_REPO }};${{ inputs.source_branch }}" >> feeds.conf.default
+      compile_targets: |
+        xray-core
+        mihomo
+        luci-app-ssr-plus
 
-      - name: 更新 Feeds 并替换最新版Golang
-        working-directory: ./sdk_dir
-        run: |
-          ./scripts/feeds update -a
-          ./scripts/feeds install -a -f -p helloworld
-          rm -rf feeds/packages/lang/golang
-          git clone https://github.com/sbwml/packages_lang_golang -b 27.x feeds/packages/lang/golang
+      collect_feeds: |
+        helloworld
 
-      - name: Generate Defconfig
-        working-directory: ./sdk_dir
-        run: |
-         touch .config
-         echo '# CONFIG_ALL is not set' > .config
-         echo '# CONFIG_ALL_KMODS is not set' >> .config
-         echo '# CONFIG_ALL_NONSHARED is not set' >> .config
-         echo 'CONFIG_LUCI_LANG_zh_Hans=y' >> .config
-         echo 'CONFIG_PACKAGE_luci-app-ssr-plus=m' >> .config
-         echo 'CONFIG_PACKAGE_luci-i18n-ssr-plus-zh-cn=m' >> .config
-         echo 'CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_NONE_V2RAY=n' >> .config
-         echo 'CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Xray=y' >> .config
-         echo 'CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Mihomo=y' >> .config
-         echo 'CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_GeoData=y' >> .config
-         echo 'CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_ShadowsocksR_Libev_Client=n' >> .config
-         echo 'CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Http_Proxy=n' >> .config
-         echo 'CONFIG_PACKAGE_mihomo=y' >> .config
-         echo 'CONFIG_PACKAGE_xray-core=y' >> .config
-         make defconfig
+      collect_prefixes: |
+        luci-app-ssr-plus
+        luci-i18n-ssr-plus
+        xray-core
+        mihomo
 
-      - name: Compile luci-app-ssr-plus
-        working-directory: ./sdk_dir
-        run: |
-          # 优先使用多核编译，失败则输出详细日志
-          make package/xray-core/compile -j$(nproc) || make package/xray-core/compile -j1 V=s
-          make package/mihomo/compile -j"$(nproc)" || make package/mihomo/compile -j1 V=s
-          make package/luci-app-ssr-plus/compile -j$(nproc) || make package/luci-app-ssr-plus/compile -j1 V=s
+      release_body: |
+        ### 自动化编译结果
+        - **架构**: `${{ inputs.arch_name }}`
+        - **SDK**: `${{ inputs.sdk_url }}`
+        - **状态**: 成功 (已禁用 Shadowsocks-Rust 以通过编译)
+        - **文件**: 包含 SSR-Plus 及其所有依赖包
 
-      - name: Collect Output Files
-        run: |
-          mkdir -p output_artifacts
-          # 查找并收集 .apk 或 .ipk 文件
-          find sdk_dir/bin/ -type f \( -name "*.apk" -o -name "*.ipk" \) -path "*/helloworld/*" -exec cp {} output_artifacts/ \;
-
-      - name: Upload to GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: SSR-Plus-${{ inputs.arch_name }}-${{ steps.tag_date.outputs.date }}
-          name: 🚀 SSR-Plus (${{ inputs.arch_name }}) - ${{ steps.tag_date.outputs.date }}
-          files: output_artifacts/*
-          body: |
-            ### 自动化编译结果
-            - **架构**: `${{ inputs.arch_name }}`
-            - **SDK**: `${{ inputs.sdk_url }}`
-            - **状态**: 成功 (已禁用 Shadowsocks-Rust 以通过编译)
-            - **文件**: 包含 SSR-Plus 及其所有依赖包
+        > 固件构建（build-n1）会自动拉取本 Release 里最新的 apk，请勿随意删除。

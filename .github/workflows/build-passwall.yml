@@ -1,8 +1,28 @@
+# =============================================================================
+# 入口工作流：编译 luci-app-passwall 并发布为 Release
+# =============================================================================
+#
+# 【本文件只做三件事】
+#   1. 提供手动运行表单（inputs 与原版逐字一致，运行历史与书签不受影响）
+#   2. 声明本插件特有的 feeds / defconfig / 编译目标
+#   3. 调用可复用工作流 .github/workflows/build-plugin.yml 完成实际构建
+#
+# 真正的构建逻辑全部在 build-plugin.yml，改一处三个插件同时生效。
+#
+# 【为什么现在这个流水线能编过了】
+#   原版用 `make package/luci-app-passwall/compile`。feeds install 之后包的真实
+#   路径其实是 package/feeds/passwall_luci/luci-app-passwall，顶层 make 对
+#   `package/<名字>` 这种写法并不总能命中，这很可能是本流水线至今 0 个 Release
+#   的直接原因。新的 build-plugin.yml 会在运行时解析真实路径，找不到就明确报错，
+#   不再靠运气。
+# =============================================================================
+
 name: 编译 luci-app-passwall
 
 on:
   workflow_dispatch:
     inputs:
+      # ── 以下四项与原版完全一致（名称、描述、默认值均未改动）──
       sdk_url:
         description: '🎯 OpenWrt SDK 下载链接 (.tar.zst)'
         required: true
@@ -27,90 +47,56 @@ on:
 permissions:
   contents: write
 
-env:
-  PASSWALL_PKG_REPO: "https://github.com/Openwrt-Passwall/openwrt-passwall-packages.git"
-  PASSWALL_LUCI_REPO: "https://github.com/Openwrt-Passwall/openwrt-passwall.git"
-
 jobs:
   build:
-    name: Build Passwall (${{ inputs.arch_name }})
-    runs-on: ubuntu-24.04
+    uses: ./.github/workflows/build-plugin.yml
+    with:
+      plugin_name: 'Passwall'
 
-    steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
+      sdk_url: ${{ inputs.sdk_url }}
+      arch_name: ${{ inputs.arch_name }}
+      source_branch: ${{ inputs.source_branch }}
+      use_cache: ${{ inputs.use_cache }}
 
-      - name: Generate Tag Date
-        id: tag_date
-        run: echo "date=$(date +'%Y.%m.%d-%H%M')" >> $GITHUB_OUTPUT
+      # ── Passwall 专用 feeds ──
+      # 格式：<feed名> <仓库URL>，分支统一用 source_branch 拼接
+      # feed 名会决定 bin/packages/<arch>/<feed>/ 的目录名，收集依赖它，不要随意改
+      feeds_conf: |
+        passwall_packages https://github.com/Openwrt-Passwall/openwrt-passwall-packages.git
+        passwall_luci https://github.com/Openwrt-Passwall/openwrt-passwall.git
 
-      - name: Install System Dependencies
-        env:
-          DEBIAN_FRONTEND: noninteractive
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential clang flex bison g++ gawk gcc-multilib g++-multilib gettext git libncurses5-dev libssl-dev python3-setuptools rsync swig unzip zlib1g-dev file wget curl zstd
+      # 全量安装（Passwall 依赖大量来自 packages feed 的库）
+      feeds_install_cmd: './scripts/feeds install -a'
 
-      - name: Cache Downloaded Sources
-        if: ${{ inputs.use_cache }}
-        uses: actions/cache@v4
-        with:
-          path: sdk_dir/dl
-          key: ${{ runner.os }}-openwrt-dl-${{ inputs.arch_name }}-${{ hashFiles('**/*.yml') }}
-          restore-keys: |
-            ${{ runner.os }}-openwrt-dl-${{ inputs.arch_name }}-
+      # ── Defconfig ──
+      # 【修复】原版写了三行无效配置，实测全部是死配置：
+      #   CONFIG_LUCI_LANG_zh_cn=y            ← luci 的语言开关只有 zh_Hans 这一种拼写
+      #   CONFIG_PACKAGE_luci-i18n-passwall-zh-Hans=y  ← 包名不存在
+      #   CONFIG_PACKAGE_luci-i18n-passwall-zh_Hans=y  ← 包名不存在
+      # 依据 luci 的 luci.mk：LUCI_LC_ALIAS.zh_Hans=zh-cn，翻译包名只有 zh-cn / zh-tw。
+      # 现有 Release 里的资产名 luci-i18n-zerotier-zh-cn-*.apk 也印证了这一点。
+      defconfig: |
+        CONFIG_LUCI_LANG_zh_Hans=y
+        CONFIG_PACKAGE_luci-i18n-passwall-zh-cn=y
 
-      - name: Download and Extract OpenWrt SDK
-        run: |
-          echo "Downloading SDK..."
-          wget -q -O sdk.tar.zst "${{ inputs.sdk_url }}"
-          
-          echo "Extracting SDK..."
-          mkdir -p sdk_dir
-          # 【完美修复】直接铺平解压，无惧缓存目录干扰
-          tar -I zstd -xf sdk.tar.zst -C sdk_dir --strip-components=1
+      compile_targets: |
+        luci-app-passwall
 
-      - name: Add Passwall Feeds
-        working-directory: ./sdk_dir
-        run: |
-          echo "src-git passwall_packages ${{ env.PASSWALL_PKG_REPO }};${{ inputs.source_branch }}" >> feeds.conf.default
-          echo "src-git passwall_luci ${{ env.PASSWALL_LUCI_REPO }};${{ inputs.source_branch }}" >> feeds.conf.default
+      # 按 feed 收集：会把 Passwall 的全套依赖（ipt2socks、microsocks、xray-core 等）一起带上
+      collect_feeds: |
+        passwall_packages
+        passwall_luci
 
-      - name: Update and Install Feeds
-        working-directory: ./sdk_dir
-        run: |
-          ./scripts/feeds update -a
-          ./scripts/feeds install -a
+      # 按包名前缀兜底
+      collect_prefixes: |
+        luci-app-passwall
+        luci-i18n-passwall
 
-      - name: Generate Defconfig
-        working-directory: ./sdk_dir
-        run: |
-          echo "CONFIG_LUCI_LANG_zh_Hans=y" >> .config
-          echo "CONFIG_LUCI_LANG_zh_cn=y" >> .config
-          echo "CONFIG_PACKAGE_luci-i18n-passwall-zh-cn=y" >> .config
-          echo "CONFIG_PACKAGE_luci-i18n-passwall-zh-Hans=y" >> .config
-          echo "CONFIG_PACKAGE_luci-i18n-passwall-zh_Hans=y" >> .config
-          make defconfig
+      release_body: |
+        ### 自动化编译结果
+        - **编译目标架构**: `${{ inputs.arch_name }}`
+        - **使用的 SDK**: `${{ inputs.sdk_url }}`
+        - **源码分支**: `${{ inputs.source_branch }}`
+        - *此 Release 已经自动过滤了官方基础依赖包，仅包含 Passwall 相关核心插件。*
 
-      - name: Compile luci-app-passwall
-        working-directory: ./sdk_dir
-        run: |
-          make package/luci-app-passwall/compile -j$(nproc) || make package/luci-app-passwall/compile -j1 V=s
-
-      - name: Collect Custom APK Files
-        run: |
-          mkdir -p output_apk
-          find sdk_dir/bin/ -type f \( -path "*/passwall_luci/*" -o -path "*/passwall_packages/*" \) -name "*.apk" -exec cp {} output_apk/ \;
-
-      - name: Upload to GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: Passwall-${{ inputs.arch_name }}-${{ steps.tag_date.outputs.date }}
-          name: 🚀 Passwall (${{ inputs.arch_name }}) - ${{ steps.tag_date.outputs.date }}
-          files: output_apk/*.apk
-          body: |
-            ### 自动化编译结果
-            - **编译目标架构**: `${{ inputs.arch_name }}`
-            - **使用的 SDK**: `${{ inputs.sdk_url }}`
-            - **源码分支**: `${{ inputs.source_branch }}`
-            - *此 Release 已经自动过滤了官方基础依赖包，仅包含 Passwall 相关核心插件。*
+        > 固件构建（build-n1）会自动拉取本 Release 里最新的 apk，请勿随意删除。

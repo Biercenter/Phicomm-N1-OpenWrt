@@ -1,0 +1,31 @@
+# =============================================================================
+# 本仓库是纯 workflow 仓库，没有编译产物需要忽略。
+# 这里只挡住本地调试时容易误提交的东西。
+# =============================================================================
+
+# 本地凭据（PAT 等）—— 绝对不能提交
+.secrets/
+*.token
+*.pat
+
+# 本地构建产物
+output/
+openwrt-armsr/
+openwrt/
+sdk_dir/
+plugin-apks/
+*.img.gz
+*.rootfs.tar.gz
+
+# 编辑器与系统
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Python / Node 本地调试残留
+__pycache__/
+*.pyc
+node_modules/

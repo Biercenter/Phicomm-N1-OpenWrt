@@ -1,0 +1,370 @@
+# =============================================================================
+# 可复用工作流：用 OpenWrt SDK 交叉编译单个第三方插件，并发布为 GitHub Release
+# =============================================================================
+#
+# 【整体数据流】
+#   入口工作流（build-passwall / build-ssr-plus-new / build-zerotier）
+#     └─ uses: ./.github/workflows/build-plugin.yml
+#          ├─ 1. 计算 SDK 指纹（缓存 key 用）
+#          ├─ 2. 恢复 sdk_dir/dl 源码缓存
+#          ├─ 3. 下载 SDK 并铺平解压到 sdk_dir/
+#          ├─ 4. 追加第三方 feeds 到 sdk_dir/feeds.conf.default
+#          ├─ 5. feeds update -a + 自定义 install 命令
+#          ├─ 6. 编译前预处理（例如替换 golang feed）
+#          ├─ 7. 生成 .config 并 make defconfig
+#          ├─ 8. 逐个编译目标包（自动解析 package/feeds/<feed>/<pkg> 真实路径）
+#          ├─ 9. 收集 .apk/.ipk 产物（按 feed 目录名 + 包名前缀，双通道）
+#          └─ 10. 校验非空 → 上传 artifact → 发布 Release
+#
+# 【为什么用可复用工作流而不是 YAML 锚点】
+#   GitHub Actions 的 YAML 锚点（&/*）在跨文件时不可用，同一文件内也只能复用
+#   值而不能复用 jobs/steps。三个插件工作流原本有 66 行逐字重复，只能靠
+#   workflow_call 才能真正做到单点维护。
+#
+# 【与固件构建的隐式契约 —— 改动前必读】
+#   build-n1.yml 通过 .github/scripts/fetch-plugin-apks.sh 反过来消费本工作流产出的
+#   Release。匹配规则是：
+#        Release.name 同时包含【插件名】与【架构名 armsr-armv8】
+#   因此 release 的 name 里必须保留 "Passwall" / "SSR-Plus" / "ZeroTier" 与
+#   armsr-armv8 这两个特征串，否则固件构建会静默拿不到插件。
+#   日期后缀、图标、"🚀" 都可以随便改，但上面两个特征串不能删。
+# =============================================================================
+
+name: 插件编译（可复用）
+
+on:
+  # 只允许被其它工作流调用，不提供手动的 workflow_dispatch 入口
+  workflow_call:
+    inputs:
+      plugin_name:
+        description: '插件显示名，用于 Release 标题/标签前缀（必须是 Passwall、SSR-Plus、ZeroTier 之一，固件构建依赖该字符串匹配）'
+        required: true
+        type: string
+
+      sdk_url:
+        description: 'OpenWrt SDK 下载链接 (.tar.zst)'
+        required: true
+        type: string
+
+      arch_name:
+        description: '架构名称，用于输出文件命名（如 armsr-armv8）'
+        required: true
+        type: string
+
+      source_branch:
+        description: '第三方 feed 源码分支'
+        required: true
+        type: string
+
+      use_cache:
+        description: '是否启用 sdk_dir/dl 源码缓存'
+        required: false
+        type: boolean
+        default: true
+
+      feeds_conf:
+        description: |
+          追加到 feeds.conf.default 的行，每行格式：<feed名><空格><仓库URL>
+          分支由 source_branch 统一拼接，因此这里不要写 ;分支
+        required: true
+        type: string
+
+      feeds_install_cmd:
+        description: '在 ./scripts/feeds update -a 之后执行的安装命令（如 ./scripts/feeds install -a）'
+        required: true
+        type: string
+
+      pre_build_script:
+        description: '生成 .config 之前执行的额外 shell，工作目录为 sdk_dir（留空则不执行）'
+        required: false
+        type: string
+        default: ''
+
+      defconfig:
+        description: '追加到 .config 的配置行，每行一条'
+        required: true
+        type: string
+
+      compile_targets:
+        description: '需要编译的包名，每行一个（会自动解析到 package/feeds/<feed>/<pkg> 真实路径）'
+        required: true
+        type: string
+
+      collect_feeds:
+        description: '按 feed 目录名收集产物，每行一个（如 passwall_packages）'
+        required: false
+        type: string
+        default: ''
+
+      collect_prefixes:
+        description: '按包名前缀收集产物，每行一个（如 luci-app-passwall）'
+        required: false
+        type: string
+        default: ''
+
+      release_body:
+        description: 'Release 说明正文'
+        required: false
+        type: string
+        default: ''
+
+# 发布 Release 需要写 contents
+permissions:
+  contents: write
+
+# 同一插件 + 同一架构串行执行：
+# 原版没有 concurrency，两个同名流水线并发时 tag 只精确到分钟，会直接撞车。
+concurrency:
+  group: plugin-${{ inputs.plugin_name }}-${{ inputs.arch_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ inputs.plugin_name }} (${{ inputs.arch_name }})
+    runs-on: ubuntu-24.04
+    # 原版没有超时保护，feeds 卡住会白烧 6 小时（GitHub 默认上限）
+    timeout-minutes: 120
+
+    steps:
+      - name: 1. 检出仓库
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # 只需要 .github/scripts 里的辅助脚本，不需要完整历史
+          fetch-depth: 1
+
+      - name: 2. 计算 SDK 缓存指纹
+        id: sdk
+        env:
+          SDK_URL: ${{ inputs.sdk_url }}
+        run: |
+          set -euo pipefail
+          # 只用文件名做指纹，因为同一个 SDK 文件名唯一对应一个版本（含 OpenWrt 版本号 + 架构）
+          file_name="$(basename "${SDK_URL}")"
+          sdk_key="$(printf '%s' "${file_name}" | sha256sum | cut -c1-12)"
+          echo "文件名: ${file_name}"
+          echo "指纹  : ${sdk_key}"
+          echo "file_name=${file_name}" >> "$GITHUB_OUTPUT"
+          echo "sdk_key=${sdk_key}" >> "$GITHUB_OUTPUT"
+
+      - name: 3. 生成时间戳（含 run_number，避免并发撞车）
+        run: |
+          set -euo pipefail
+          # 原版只到分钟：date +'%Y.%m.%d-%H%M'
+          # 同一分钟内触发两次就会撞 tag，导致 Release 覆盖或报错。
+          # 追加 run_number 后全局唯一，且不改变 "插件名 + 架构" 这两个特征串。
+          tag_date="$(date +'%Y.%m.%d-%H%M')-r${GITHUB_RUN_NUMBER}"
+          echo "TAG_DATE=${tag_date}" >> "$GITHUB_ENV"
+          echo "本次 Release 后缀: ${tag_date}"
+
+      - name: 4. 安装编译依赖
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang flex bison g++ gawk \
+            gcc-multilib g++-multilib gettext git libncurses5-dev \
+            libssl-dev python3-setuptools rsync swig unzip zlib1g-dev \
+            file wget curl zstd
+
+      - name: 5. 恢复 SDK 源码缓存
+        if: ${{ inputs.use_cache }}
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: sdk_dir/dl
+          # 【修复】原版 key 是 ${runner.os}-openwrt-dl-${arch_name}-${hashFiles('**/*.yml')}
+          #   问题 1：不区分 SDK 版本 —— 换了 OpenWrt 版本仍然命中旧缓存，可能拿到不匹配的源码包；
+          #   问题 2：hashFiles('**/*.yml') 把三个工作流算在一起 —— 改任意一个 yml 就让三个
+          #           插件流水线的缓存全部失效，且三者共用同一 restore-key 前缀互相污染。
+          # 现在：架构 + SDK 指纹 + 本工作流自身内容哈希，三者共同决定 key。
+          key: ${{ runner.os }}-openwrt-dl-${{ inputs.arch_name }}-${{ steps.sdk.outputs.sdk_key }}-${{ hashFiles('.github/workflows/build-plugin.yml') }}
+          restore-keys: |
+            ${{ runner.os }}-openwrt-dl-${{ inputs.arch_name }}-${{ steps.sdk.outputs.sdk_key }}-
+            ${{ runner.os }}-openwrt-dl-${{ inputs.arch_name }}-
+
+      - name: 6. 下载并解包 OpenWrt SDK
+        env:
+          SDK_URL: ${{ inputs.sdk_url }}
+        run: |
+          set -euo pipefail
+          echo "下载 SDK: ${SDK_URL}"
+          wget -q -O sdk.tar.zst "${SDK_URL}"
+
+          echo "解包 SDK ..."
+          # 【修复】原 build-passwall 只 mkdir -p 不清空；如果上一次运行残留了 sdk_dir，
+          # tar 会与旧文件混在一起，产生难以定位的编译错误。这里统一先清空。
+          rm -rf sdk_dir
+          mkdir -p sdk_dir
+          tar -I zstd -xf sdk.tar.zst -C sdk_dir --strip-components=1
+          rm -f sdk.tar.zst
+
+          echo "SDK 解包完成，顶层内容："
+          find sdk_dir -maxdepth 1 -mindepth 1 -printf '%f\n' | sort | head -20
+
+      - name: 7. 追加第三方 feeds
+        working-directory: ./sdk_dir
+        env:
+          FEEDS_CONF: ${{ inputs.feeds_conf }}
+          SOURCE_BRANCH: ${{ inputs.source_branch }}
+        run: |
+          set -euo pipefail
+          # 每行 "feed名 url" -> "src-git feed名 url;分支"
+          while IFS= read -r line; do
+            line="$(printf '%s' "${line}" | tr -d '\r')"
+            # 跳过空行
+            if [ -z "$(printf '%s' "${line}" | tr -d '[:space:]')" ]; then
+              continue
+            fi
+            feed_name="${line%% *}"
+            feed_url="${line#* }"
+            printf 'src-git %s %s;%s\n' "${feed_name}" "${feed_url}" "${SOURCE_BRANCH}" >> feeds.conf.default
+          done <<< "${FEEDS_CONF}"
+
+          echo "==== feeds.conf.default ===="
+          cat feeds.conf.default
+
+      - name: 8. 更新并安装 feeds
+        working-directory: ./sdk_dir
+        env:
+          FEEDS_INSTALL_CMD: ${{ inputs.feeds_install_cmd }}
+        run: |
+          set -euo pipefail
+          ./scripts/feeds update -a
+          echo "执行安装命令: ${FEEDS_INSTALL_CMD}"
+          bash -c "${FEEDS_INSTALL_CMD}"
+
+      - name: 9. 编译前预处理
+        if: ${{ inputs.pre_build_script != '' }}
+        working-directory: ./sdk_dir
+        env:
+          PRE_BUILD_SCRIPT: ${{ inputs.pre_build_script }}
+        run: |
+          set -euo pipefail
+          bash -euo pipefail -c "${PRE_BUILD_SCRIPT}"
+
+      - name: 10. 生成 .config
+        working-directory: ./sdk_dir
+        env:
+          DEFCONFIG: ${{ inputs.defconfig }}
+        run: |
+          set -euo pipefail
+          # 【修复】原 ssr-plus 里 `touch .config` 之后紧跟 `echo ... > .config`，
+          # touch 完全多余且 > 会清空；这里直接用 `: >` 明确表达「清空」。: > .config
+          : > .config
+          printf '%s\n' "${DEFCONFIG}" >> .config
+          make defconfig
+
+          echo "==== 关键配置回显（确认没被 defconfig 丢弃）===="
+          grep -E '^CONFIG_(LUCI_LANG|PACKAGE_luci-app|PACKAGE_luci-i18n|PACKAGE_xray-core|PACKAGE_mihomo|PACKAGE_zerotier)' .config || true
+
+      - name: 11. 编译目标包
+        working-directory: ./sdk_dir
+        env:
+          COMPILE_TARGETS: ${{ inputs.compile_targets }}
+        run: |
+          set -euo pipefail
+          # 【重要修复】原版直接写 `make package/luci-app-passwall/compile`。
+          # 但 feeds install 之后，包的真实路径是 package/feeds/<feed>/<pkg>，
+          # 顶层 make 只认这个完整子目录路径，写 package/<pkg>/compile 有时能命中、
+          # 有时会报 "No rule to make target"，是 Passwall 流水线长期失败的典型原因。
+          # 这里在运行时把包名解析成真实路径，解析不到就明确报错，而不是靠运气。
+          while IFS= read -r pkg; do
+            pkg="$(printf '%s' "${pkg}" | tr -d '[:space:]')"
+            [ -z "${pkg}" ] && continue
+
+            target=""
+            if [ -d "package/feeds" ]; then
+              # 用 find 而不是 ls -d 通配：包名里带特殊字符时 ls 会解析错，
+              # 而且 ls 的错误输出还会混进变量里。
+              target="$(find package/feeds -mindepth 2 -maxdepth 2 -type d -name "${pkg}" -print -quit 2>/dev/null || true)"
+            fi
+            if [ -z "${target}" ] && [ -d "package/${pkg}" ]; then
+              target="package/${pkg}"
+            fi
+            if [ -z "${target}" ] && [ -d "feeds/${pkg}" ]; then
+              target="feeds/${pkg}"
+            fi
+
+            if [ -z "${target}" ]; then
+              echo "::error::找不到编译目标 [${pkg}]，可能 feeds 安装失败或包名拼写有误"
+              echo "当前 package/feeds 下的内容："
+              find package/feeds -mindepth 1 -maxdepth 2 -type d -printf '%P\n' 2>/dev/null | sort | head -40 || true
+              exit 1
+            fi
+
+            echo "==> 编译 ${pkg}  路径=${target}"
+            # 多核优先；失败后用 -j1 V=s 重跑，把真正的错误行打出来
+            if ! make "${target}/compile" -j"$(nproc)"; then
+              echo "::warning::${pkg} 多核编译失败，改用 -j1 V=s 输出完整日志"
+              make "${target}/compile" -j1 V=s
+            fi
+          done <<< "${COMPILE_TARGETS}"
+
+      - name: 12. 收集编译产物
+        env:
+          COLLECT_FEEDS: ${{ inputs.collect_feeds }}
+          COLLECT_PREFIXES: ${{ inputs.collect_prefixes }}
+        run: |
+          set -euo pipefail
+          mkdir -p output_apk
+
+          # 通道 A：按 feed 目录名收集。
+          # bin/packages/<arch>/<feed>/ 的 <feed> 就是我们自己写的 src-git 名字，
+          # 所以只要 feeds.conf 里 feed 名不变，这个通道就是可靠的。
+          # 好处是能把插件的全部依赖包（ipt2socks、xray-core 等）一起带上。
+          while IFS= read -r feed; do
+            feed="$(printf '%s' "${feed}" | tr -d '[:space:]')"
+            [ -z "${feed}" ] && continue
+            echo "按 feed 收集: ${feed}"
+            find sdk_dir/bin/packages -type f -path "*/${feed}/*" \
+              \( -name '*.apk' -o -name '*.ipk' \) \
+              -exec cp -f {} output_apk/ \; 2>/dev/null || true
+          done <<< "${COLLECT_FEEDS}"
+
+          # 通道 B：按包名前缀收集。用于兜底那些被安装到官方 feeds 目录下的包
+          # （比如地狱级 golang / xray-core 有时会落到 packages feed）。
+          while IFS= read -r prefix; do
+            prefix="$(printf '%s' "${prefix}" | tr -d '[:space:]')"
+            [ -z "${prefix}" ] && continue
+            echo "按前缀收集: ${prefix}"
+            find sdk_dir/bin/packages -type f \
+              \( -name '*.apk' -o -name '*.ipk' \) -name "${prefix}*" \
+              -exec cp -f {} output_apk/ \; 2>/dev/null || true
+          done <<< "${COLLECT_PREFIXES}"
+
+          echo "==== 收集结果 ===="
+          ls -l output_apk || true
+          count="$(find output_apk -maxdepth 1 -type f | wc -l)"
+          echo "共 ${count} 个文件"
+
+          # 【关键修复】原版没有非空校验：一旦 feeds 目录名变化或编译目标写错，
+          # find 什么也扫不到，脚本照样成功退出，最后发出一个「空 Release」。
+          # Passwall 至今 0 个 Release 极可能就是被这个静默逻辑吞掉了。
+          if [ "${count}" -eq 0 ]; then
+            echo "::error::没有收集到任何产物。请检查 collect_feeds / collect_prefixes 与 bin/packages 下的实际目录名是否一致。"
+            echo "---- bin/packages 结构参考 ----"
+            find sdk_dir/bin/packages -maxdepth 2 -type d 2>/dev/null | head -30 || true
+            echo "---- 实际 build 出来的包文件 ----"
+            find sdk_dir/bin -type f \( -name '*.apk' -o -name '*.ipk' \) 2>/dev/null | head -30 || true
+            exit 1
+          fi
+
+      - name: 13. 上传产物（即使后续发布失败也保留）
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ inputs.plugin_name }}-${{ inputs.arch_name }}-apk
+          path: output_apk/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: 14. 发布到 GitHub Releases
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          # 注意：前缀 "插件名" 与架构名是固件构建的匹配依据，不要删改
+          tag_name: ${{ inputs.plugin_name }}-${{ inputs.arch_name }}-${{ env.TAG_DATE }}
+          name: 🚀 ${{ inputs.plugin_name }} (${{ inputs.arch_name }}) - ${{ env.TAG_DATE }}
+          files: output_apk/*
+          body: ${{ inputs.release_body }}
+          token: ${{ secrets.GITHUB_TOKEN }}
