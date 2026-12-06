@@ -54,7 +54,7 @@ Actions → 制作 Phicomm N1 OpenWrt 固件 → Run workflow。
 | `with_passwall` | 是否集成 Passwall | `false` |
 | `with_ssr_plus` | 是否集成 SSR-Plus | `true` |
 | `with_zerotier` | 是否集成 ZeroTier | `true` |
-| `ophub_ref` | 上游 ophub 仓库的 commit/branch/tag | 固定到已验证的 commit |
+| `ophub_ref` | 上游 ophub 仓库的分支/commit/tag | `main`（始终拉最新） |
 | `kernel_version` | 内核版本 | `6.18.y` |
 | `default_ip` | 固件默认 LAN IP | `192.168.100.1` |
 | `use_cache` | 是否使用下载缓存 | `true` |
@@ -95,17 +95,19 @@ CONFIG_PACKAGE_luci-i18n-zerotier-zh_Hans=y
 
 ### 3. 修复 Passwall 收集不到产物的问题
 
-原版用 `make package/luci-app-passwall/compile` 编译。但 feeds install 之后包的真实路径是 `package/feeds/passwall_luci/luci-app-passwall`，顶层 make 对这种写法并不总能命中 —— 这很可能是 Passwall 流水线至今 **0 个 Release** 的直接原因。
+原版用 `make package/luci-app-passwall/compile` 编译。但 feeds install 之后包的路径由 `scripts/feeds` 决定，`package/feeds/<feed>/<包名>` 是它创建的**符号链接**，顶层 make 对这种写法并不总能命中 —— 这很可能是 Passwall 流水线长期 **0 个 Release** 的直接原因（旧的收集逻辑写死 `*/passwall_luci/*` 这类目录名，一旦不命中就静默产出空 Release）。
 
-新的 `build-plugin.yml` 在运行时依次尝试 `package/feeds/*/<名字>`、`package/<名字>`、`feeds/<名字>`，找到才编译；全都找不到就明确报错并列出可用目录，而不是"编完发现没有产物"。
+新的 `build-plugin.yml` 先试短路径 `package/<名字>`，不通再用 `find` 解析出的真实路径（`-xtype d`，能同时匹配真目录和指向目录的符号链接），两条候选都先 `-j$(nproc)` 再降级 `-j1 V=s`；全都失败才明确报错并打印 `package/feeds` 的真实结构。
 
-同样地，收集阶段如果没匹配到任何文件，会直接失败并打印 `bin/packages` 的真实结构，不再产出空的 Release。
+收集阶段改成双通道：按 feed 目录名收集、按包名前缀收集，两路去重合并；如果最终一个文件都没有，直接失败并打印 `bin/packages` 的结构，不再产出空的 Release。
 
-### 4. 上游依赖固定版本
+已实测：Passwall 首次成功产出 `luci-app-passwall`、`luci-i18n-passwall-zh-cn` 等 5 个 apk。
+
+### 4. 上游 ophub 改为跟随最新代码
 
 | 位置 | 优化前 | 优化后 |
 | --- | --- | --- |
-| ophub 源码 | `git clone --depth 1 ...` 跟随 main | 按 `ophub_ref` 精确检出，默认固定 commit |
+| ophub 源码 | `git clone --depth 1 ...` 跟随 main | 同样跟随 `main`（由 `ophub_ref` 控制，可临时改填 commit） |
 | free-disk-space | `@main` | `@54081f1`（v1.3.1） |
 | actions/checkout | `@v4` | `@11d5960`（v4） |
 | actions/cache | `@v4` | `@0057852`（v4） |
@@ -113,9 +115,11 @@ CONFIG_PACKAGE_luci-i18n-zerotier-zh_Hans=y
 | action-gh-release | `@v2` | `@3bb1273`（v2） |
 | golang 工具链 | 分支硬编码 `27.x` | 由 `golang_branch` 输入控制 |
 
-固定到 commit sha 的好处是：上游发新版、改行为、甚至删 tag，都不会让本仓库的流水线在半夜突然变红。需要升级时改一处即可。
+ophub 上游保持跟随 `main`，这样不用盯着它更新，它修好的东西你也能第一时间拿到。代价是上游若改了 `imagebuilder.sh` 的结构，构建会失败——但这是**明确报错**，不是静默产出错固件：第 6 步精简包列表、第 8 步注入插件拷贝、第 9 步生成 uci-defaults，每一处都先断言锚点或包名存在，找不到就带着提示退出。
 
-`ophub_ref` 保留为可覆盖输入，想试上游最新代码不用改文件。
+真出问题时的排查顺序：看日志里第一个 `::error::`，如果指向「找不到锚点」或「没找到某包列表」，说明上游改了写法；此时把 `ophub_ref` 填成一个已知可用的 commit sha（发布说明里会记录每次实际用的是哪个 commit），就能立刻锁回旧版本继续出固件，等你确认新版没问题再清空。
+
+GitHub Actions 本身的 action 全部 pin 到 commit sha：它们是**次要依赖**，升级频率低且与固件无关，固定住可以避免某天 `@v4` 被推成不兼容的新版本。
 
 ### 5. 固件构建的其他修正
 

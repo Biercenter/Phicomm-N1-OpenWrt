@@ -44,9 +44,9 @@ on:
 
       # ── 新增（全部带默认值，不填与旧版行为一致）──
       ophub_ref:
-        description: '📌 ophub 上游 commit/branch/tag（留空使用内置固定版本）'
+        description: '📌 ophub 上游分支（默认 main，始终拉最新；也可填具体 commit/tag 临时锁到固定版本）'
         required: false
-        default: '6e9490970d9c8971a913f1315c0ef3e3ce2f82b4'
+        default: 'main'
         type: string
       kernel_version:
         description: '🧠 内核版本（仅支持 6.12.y / 6.18.y）'
@@ -154,9 +154,13 @@ jobs:
         run: |
           set -euo pipefail
           echo "==== 正在克隆 ophub 仓库 ===="
-          # 【修复】旧版 git clone --depth 1 直接跟 main，上游一改就可能整条流水线崩。
-          # 现在按 OPHUB_REF 精确检出（可以是 commit sha、分支或 tag），
-          # 默认值就是当前已验证可用的 6e94909…。
+          # 【策略说明】默认跟随上游 main 分支，每次都拿最新代码。
+          # 好处是不用盯着上游更新；代价是上游若改了 imagebuilder.sh 的
+          # 结构（比如改掉我们依赖的锚点），流水线会在本文件后续的断言处
+          # 明确报错，而不是静默产出错固件。
+          #
+          # 出问题时不用改代码：把本工作流的 ophub_ref 输入填成一个已知
+          # 可用的 commit sha 或 tag，就能临时锁回旧版本验证，验证完再清空。
           git init amlogic-s9xxx-openwrt
           cd amlogic-s9xxx-openwrt
           git remote add origin https://github.com/ophub/amlogic-s9xxx-openwrt.git
@@ -167,6 +171,12 @@ jobs:
           git checkout --detach FETCH_HEAD
           echo "==== 已检出 ===="
           git log -1 --format='commit %H%n作者  %an%n时间  %ad%n说明  %s'
+
+          # 把实际检出的 commit 记到环境变量里，发布说明会带上它。
+          # 这样隔一段时间回看某次固件时，能确切知道它建在上游哪个 commit 上。
+          OPHUB_COMMIT="$(git rev-parse HEAD)"
+          echo "OPHUB_COMMIT=${OPHUB_COMMIT}" >> "${GITHUB_ENV}"
+          echo "实际 commit: ${OPHUB_COMMIT}"
 
           echo "==== 正在安装 Ubuntu 24.04 编译环境依赖 ===="
           sudo apt-get update -y
@@ -470,7 +480,7 @@ jobs:
             echo "- OpenWrt 版本: ${OPENWRT_VERSION}"
             echo "- 内核版本: ${KERNEL_VERSION}"
             echo "- 默认 LAN IP: ${DEFAULT_IP}"
-            echo "- ophub 上游: ${OPHUB_REF}"
+            echo "- ophub 上游: ${OPHUB_REF} (${OPHUB_COMMIT})"
             echo "- 编译时间: ${RELEASE_TAG}"
             echo ""
             echo "### 集成插件"
