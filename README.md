@@ -45,7 +45,7 @@ ImageBuilder + `remake`，为 **Phicomm N1（Amlogic s905d）** 制作 OpenWrt �
 ```
 .github/
 ├── scripts/
-│   ├── patch-upstream-imagebuilder.sh   精简上游 imagebuilder.sh（移包、禁用匿名 API）
+│   ├── patch-upstream-imagebuilder.sh   精简上游 imagebuilder.sh（移包、禁用匿名 API、修复 Makefile ABI 解析）
 │   ├── fetch-amlogic-apk.sh             用 gh CLI 下载 luci-app-amlogic
 │   ├── fetch-plugin-apks.sh             按严格前缀下载本仓库插件 apk
 │   └── ssr-plus-golang.sh               替换 feeds/packages/lang/golang
@@ -105,6 +105,19 @@ ImageBuilder + `remake`，为 **Phicomm N1（Amlogic s905d）** 制作 OpenWrt �
 - `zzz-custom-settings` 增加 `#!/bin/sh`、目录不存在时安全退出、执行失败可见。
 - 新增 `lint.yml`、`upstream-check.yml`、`.gitignore`、本 README。
 
+### 8. 修复 OpenWrt 25.12.6 ImageBuilder 的 APK ABI 解析
+- **现象**：`make image` 报 `openwrt:section (no such package)`，导致 step 10
+  「编译 RootFS 根文件系统」失败。
+- **原因**：25.12.6 官方 ImageBuilder 的 `GetABISuffix` 用 `awk -F= '{print $2}'`
+  解析 `apk query --fields tags` 输出；apk 3.x 在同一行输出多个 tag 时（如
+  `openwrt:abiversion=1 openwrt:section=base`），会得到 `1 openwrt:section`，
+  被 `FormatPackages` 当成包名。上游已在 openwrt/openwrt#21660 修复，但
+  `v25.12.6` tag / 下载站 tarball 仍是旧写法。
+- **修复**：`patch-upstream-imagebuilder.sh` 在 `rebuild_firmware()` 开头注入一段
+  补丁，运行时把 ImageBuilder `Makefile` 的解析改为
+  `tr ' ' '\n' | grep '^openwrt:abiversion=' | cut -d= -f2`；已含新写法或找不到
+  旧写法时自动跳过，并断言 `rebuild_firmware()` 锚点存在。
+
 ## 故障排查
 
 | 现象 | 可能原因 / 处理 |
@@ -115,6 +128,7 @@ ImageBuilder + `remake`，为 **Phicomm N1（Amlogic s905d）** 制作 OpenWrt �
 | `未找到 [ X ] (armsr-armv8) 的可用 Release` | 先运行对应插件编译工作流，或取消勾选该插件 |
 | `amlogic 必需包` 失败 | `ophub/luci-app-amlogic` 的 Release 资产结构变了，检查 `fetch-amlogic-apk.sh` |
 | 固件里没有插件 | 插件 Release 的 tag 必须形如 `<插件名>-armsr-armv8-<时间戳>`，且包含本体 apk |
+| `openwrt:section (no such package)` | 25.12.x ImageBuilder 的 APK ABI 解析 bug；`patch-upstream-imagebuilder.sh` 会自动注入修复，若失败查看 step 10 日志确认 `rebuild_firmware()` 锚点与 Makefile 片段 |
 
 ## 回滚
 

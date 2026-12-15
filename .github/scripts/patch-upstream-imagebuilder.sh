@@ -16,6 +16,9 @@
 #   2. 禁用上游 custom_packages() 里两次匿名 curl 调 GitHub API 的调用；
 #      luci-app-amlogic 的两个包改由 fetch-amlogic-apk.sh 用带 token 的 gh CLI
 #      预下载。
+#   3. 在 rebuild_firmware() 开头注入一段补丁，修复 OpenWrt 25.12.x 官方
+#      ImageBuilder Makefile 的 APK ABI 标签解析 bug（见下方第 4 节与
+#      openwrt/openwrt#21660）。
 #
 # 【为什么不做全局正则】
 #   旧版对整份 bash 源码跑 `s/\b(docker(-compose)?|dockerd)\b\s*//g`，会把注释、
@@ -114,6 +117,63 @@ fi
 # 3c. my_packages 的整体结构还在。防止某个替换把整段内容误伤掉。
 if ! grep -qF 'make image PROFILE="" PACKAGES="${my_packages}" FILES="files"' "${SH}"; then
   warn "上游的 make image 调用形态已变化，请人工复查 ${SH}"
+fi
+
+# ---- 4. 注入 ImageBuilder Makefile 的 APK ABI 修复 ----
+# OpenWrt 25.12.6 的 ImageBuilder Makefile 里 GetABISuffix 用 awk -F= 取 $2：
+#   $(APK) query --fields tags --match provides $(1) | grep openwrt:abiversion | awk -F= '{print $$2; exit}'
+# apk 3.x 在同一行输出多个 tag 时（空格分隔），$2 会变成 "1 openwrt:section"，
+# 于是 make image 把 openwrt:section 当包名，报 "no such package"。
+# 上游修复（openwrt/openwrt#21660）改为按空格拆行后只取 abiversion 标签：
+#   ... | tr ' ' '\n' | grep '^openwrt:abiversion=' | cut -d= -f2
+# 这里在 rebuild_firmware() 开头注入一段自包含补丁，运行时修复 Makefile；
+# 若 Makefile 已含新写法（新版 OpenWrt）则跳过。
+PATCH_MARKER='# [patch-n1] fix APK ABI tag parsing'
+if grep -qF -- "${PATCH_MARKER}" "${SH}"; then
+  echo "已包含 ImageBuilder Makefile 补丁，跳过注入"
+else
+  RB_LINE="$(awk 'index($0, "rebuild_firmware() {") == 1 { print NR; exit }' "${SH}")"
+  if [ -z "${RB_LINE}" ]; then
+    warn "上游 ${SH} 中找不到 rebuild_firmware() {，无法注入 Makefile ABI 修复，请人工复查"
+  else
+    SNIPPET="$(mktemp)"
+    trap 'rm -f "${SNIPPET}"' EXIT
+    cat > "${SNIPPET}" <<'SNIPPET_EOF'
+    # [patch-n1] fix APK ABI tag parsing
+    _n1_makefile="${imagebuilder_path}/Makefile"
+    _n1_old="grep openwrt:abiversion | awk -F= '{print \$\$2; exit}'"
+    _n1_new="tr ' ' '\n' | grep '^openwrt:abiversion=' | cut -d= -f2"
+    if [ ! -f "${_n1_makefile}" ]; then
+        error_msg "ImageBuilder Makefile not found: [ ${_n1_makefile} ]"
+    fi
+    if grep -qF -- "${_n1_new}" "${_n1_makefile}"; then
+        echo -e "${INFO} ImageBuilder Makefile already has APK ABI parsing fix."
+    elif grep -qF -- "${_n1_old}" "${_n1_makefile}"; then
+        if ! command -v python3 >/dev/null 2>&1; then
+            error_msg "python3 is required to patch ImageBuilder Makefile"
+        fi
+        python3 - "${_n1_makefile}" "${_n1_old}" "${_n1_new}" <<'PYEOF'
+import sys
+path, old, new = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(path, encoding="utf-8") as f:
+    text = f.read()
+if old not in text:
+    sys.exit(0)
+with open(path, "w", encoding="utf-8") as f:
+    f.write(text.replace(old, new))
+PYEOF
+        echo -e "${INFO} Patched ImageBuilder Makefile APK ABI tag parsing."
+    else
+        echo -e "${WARNING} ImageBuilder Makefile ABI parsing pattern not found; skipped."
+    fi
+SNIPPET_EOF
+    sed -i "${RB_LINE}r ${SNIPPET}" "${SH}"
+    if ! grep -qF -- "${PATCH_MARKER}" "${SH}"; then
+      echo "::error::注入 ImageBuilder Makefile 补丁失败: ${SH}" >&2
+      exit 1
+    fi
+    echo "已在 rebuild_firmware() 开头注入 ImageBuilder Makefile ABI 修复"
+  fi
 fi
 
 # 3d. 改完的脚本至少要通过 bash 语法检查。
