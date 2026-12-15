@@ -75,6 +75,7 @@ on:
       collect_prefixes:
         description: '收集结果时按文件名前缀过滤，逗号分隔'
         required: true
+        type: string
       required_packages:
         description: '发布前必须存在的包名，逗号分隔'
         required: true
