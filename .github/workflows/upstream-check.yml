@@ -1,0 +1,108 @@
+name: 上游结构巡检
+
+# 每周（以及手动触发）检查上游是否改了脚本结构：
+#   - ophub/amlogic-s9xxx-openwrt 的 imagebuilder.sh：包列表、注入锚点、匿名 API 调用
+#   - ophub/luci-app-amlogic 的 Release：是否还有 -js tag 和 zh-cn 语言包
+#   - 本仓库的插件 Release：是否还有 armsr-armv8 的产物
+# 上游一有变化就在 Issue 之前先以失败的形式通知（GitHub 会邮件提醒），
+# 避免等到制作固件时才在十几分钟后报 "no such package"。
+on:
+  schedule:
+    - cron: '17 3 * * 1'   # 每周一 03:17 UTC（北京时间 11:17）
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-check
+  cancel-in-progress: true
+
+env:
+  OPHUB_REPO: ophub/amlogic-s9xxx-openwrt
+  OPHUB_REF: main
+  AMLOGIC_REPO: ophub/luci-app-amlogic
+  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+jobs:
+  check:
+    name: 检查上游与插件 Release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - name: 1. 检出仓库
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: 2. 拉取上游 imagebuilder.sh
+        run: |
+          set -euo pipefail
+          mkdir -p upstream
+          curl -fsSL -o upstream/imagebuilder.sh \
+            "https://raw.githubusercontent.com/${OPHUB_REPO}/${OPHUB_REF}/config/imagebuilder/imagebuilder.sh"
+          SIZE="$(stat -c %s upstream/imagebuilder.sh)"
+          echo "imagebuilder.sh 大小: ${SIZE} 字节"
+          if [ "${SIZE}" -lt 5000 ]; then
+            echo "::error::上游 imagebuilder.sh 过小（${SIZE}B），可能下载到了错误页"; exit 1
+          fi
+
+      - name: 3. 记录上游 commit
+        run: |
+          set -euo pipefail
+          SHA="$(gh api "repos/${OPHUB_REPO}/commits/${OPHUB_REF}" --jq '.sha')"
+          echo "### ${OPHUB_REPO}@${OPHUB_REF} 当前 commit: \`${SHA}\`" >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: 4. 严格模式检查上游结构
+        run: |
+          set -euo pipefail
+          bash .github/scripts/patch-upstream-imagebuilder.sh upstream/imagebuilder.sh --strict
+
+      - name: 5. 检查注入锚点
+        run: |
+          set -euo pipefail
+          ANCHOR='# Download other luci-app-xxx'
+          if ! grep -qF "${ANCHOR}" upstream/imagebuilder.sh; then
+            echo "::error::上游 imagebuilder.sh 中找不到注入锚点 [ ${ANCHOR} ]"; exit 1
+          fi
+          echo "注入锚点存在"
+
+      - name: 6. 检查 luci-app-amlogic Release 资产
+        run: |
+          set -euo pipefail
+          TAG="$(gh api --paginate "repos/${AMLOGIC_REPO}/releases?per_page=100" \
+                  --jq '.[] | select(.tag_name | endswith("-js")) | .tag_name' 2>/dev/null \
+                | sort -V -r | head -n1 || true)"
+          if [ -z "${TAG}" ]; then
+            echo "::error::${AMLOGIC_REPO} 没有 -js tag 的 Release"; exit 1
+          fi
+          ASSETS="$(gh release view "${TAG}" --repo "${AMLOGIC_REPO}" --json assets --jq '.assets[].name')"
+          for prefix in luci-app-amlogic- luci-i18n-amlogic-zh-cn-; do
+            if ! grep -q "^${prefix}.*\.apk$" <<< "${ASSETS}"; then
+              echo "::error::${AMLOGIC_REPO}@${TAG} 缺少 ${prefix}*.apk"; exit 1
+            fi
+          done
+          echo "luci-app-amlogic 最新版本 ${TAG} 资产齐全"
+
+      - name: 7. 检查本仓库插件 Release（缺失仅告警）
+        run: |
+          set -euo pipefail
+          for NAME in ZeroTier SSR-Plus Passwall; do
+            TAG="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+                    --jq ".[] | select(.tag_name | startswith(\"${NAME}-armsr-armv8-\")) | .tag_name" 2>/dev/null \
+                  | sort -V | tail -n1 || true)"
+            if [ -z "${TAG}" ]; then
+              echo "::warning::本仓库没有 [ ${NAME} ] (armsr-armv8) 的 Release，请先运行对应插件编译工作流"
+            else
+              echo "[ ${NAME} ] 最新 Release: ${TAG}"
+            fi
+          done
+
+      - name: 8. 写入摘要
+        if: ${{ always() }}
+        run: |
+          set -euo pipefail
+          echo "" >> "${GITHUB_STEP_SUMMARY}"
+          echo "巡检结果: **${{ job.status }}**" >> "${GITHUB_STEP_SUMMARY}"

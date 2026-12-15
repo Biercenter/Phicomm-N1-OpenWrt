@@ -1,0 +1,25 @@
+# 本地临时产物
+.secrets/
+*.token
+*.pat
+output/
+openwrt-armsr/
+openwrt/
+sdk_dir/
+plugin-apks/
+upstream/
+*.img.gz
+*.rootfs.tar.gz
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 其他
+__pycache__/
+*.pyc
+node_modules/

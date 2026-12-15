@@ -1,0 +1,398 @@
+name: 编译 OpenWrt 插件 (可复用)
+
+# =============================================================================
+# 被 build-passwall.yml / build-ssr-plus-new.yml / build-zerotier.yml 调用的
+# 通用插件编译工作流。
+#
+# 抽出来的原因：
+#   原来三个插件工作流有 ~110 行几乎逐字重复的 SDK 下载、feeds、defconfig、
+#   编译、收集、发布逻辑，改一处要同步改三份；这里统一维护。
+#
+# 关键行为：
+#   - SDK 缓存的 key 按 SDK 文件名（含版本）区分，不会把 25.12.x 的 dl 缓存
+#     复用到 24.10.x；且解压 SDK 时不会覆盖已恢复的 dl 目录。
+#   - feeds 配置通过多行输入传入，逐行解析为 `src-git <名称> <url>;<分支>`。
+#   - 编译目标先解析 package/feeds/*/<包>，再回退到 package/<包>，
+#     避免自定义 feed 里的包路径写错导致 make 直接失败。
+#   - 收集结果按 feed 名（collect_feeds）与包前缀（collect_prefixes）两条线
+#     取并集；必须包含 required_packages 里每个包，否则失败而不是发空包。
+# =============================================================================
+
+on:
+  workflow_call:
+    inputs:
+      plugin_name:
+        description: '插件名（Passwall / SSR-Plus / ZeroTier），用于 tag 与 artifact 名'
+        required: true
+        type: string
+      sdk_url:
+        description: 'OpenWrt SDK 下载链接 (.tar.zst)'
+        required: true
+        type: string
+      arch_name:
+        description: '架构名称，如 armsr-armv8'
+        required: true
+        type: string
+      source_branch:
+        description: '插件源码分支'
+        required: true
+        type: string
+      use_cache:
+        description: '是否启用源码缓存'
+        required: false
+        type: boolean
+        default: true
+      feeds_conf:
+        description: '额外 feeds，每行 "<名称> <https://url>"'
+        required: true
+        type: string
+      feeds_install_cmd:
+        description: 'feeds install 命令，如 ./scripts/feeds install -a'
+        required: true
+        type: string
+      pre_build_script:
+        description: 'defconfig 之前执行的脚本（bash -euo pipefail -c，工作目录为 SDK 根目录）'
+        required: false
+        type: string
+        default: ''
+      pre_build_env:
+        description: '传给 pre_build_script 的环境变量，每行 KEY=VALUE'
+        required: false
+        type: string
+        default: ''
+      defconfig:
+        description: '写入 .config 的 defconfig 内容'
+        required: true
+        type: string
+      compile_targets:
+        description: '要编译的包名，空格或换行分隔'
+        required: true
+        type: string
+      collect_feeds:
+        description: '收集结果时按 feed 名过滤，逗号分隔'
+        required: true
+        type: string
+      collect_prefixes:
+        description: '收集结果时按文件名前缀过滤，逗号分隔'
+        required: true
+      required_packages:
+        description: '发布前必须存在的包名，逗号分隔'
+        required: true
+        type: string
+      release_body:
+        description: 'Release 说明'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: plugin-${{ inputs.plugin_name }}-${{ inputs.arch_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ inputs.plugin_name }} (${{ inputs.arch_name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    env:
+      PLUGIN_NAME: ${{ inputs.plugin_name }}
+      SDK_URL: ${{ inputs.sdk_url }}
+      ARCH_NAME: ${{ inputs.arch_name }}
+      SOURCE_BRANCH: ${{ inputs.source_branch }}
+      FEEDS_CONF: ${{ inputs.feeds_conf }}
+      FEEDS_INSTALL_CMD: ${{ inputs.feeds_install_cmd }}
+      PRE_BUILD_SCRIPT: ${{ inputs.pre_build_script }}
+      PRE_BUILD_ENV: ${{ inputs.pre_build_env }}
+      DEFCONFIG: ${{ inputs.defconfig }}
+      COMPILE_TARGETS: ${{ inputs.compile_targets }}
+      COLLECT_FEEDS: ${{ inputs.collect_feeds }}
+      COLLECT_PREFIXES: ${{ inputs.collect_prefixes }}
+      REQUIRED_PACKAGES: ${{ inputs.required_packages }}
+
+    steps:
+      - name: 1. 检出仓库
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: 2. 校验输入
+        run: |
+          set -euo pipefail
+
+          case "${PLUGIN_NAME}" in
+            Passwall|SSR-Plus|ZeroTier) ;;
+            *) echo "::error::不支持的插件名 [ ${PLUGIN_NAME} ]"; exit 1 ;;
+          esac
+
+          if ! grep -Eq '^https://[^[:space:]]+$' <<< "${SDK_URL}"; then
+            echo "::error::sdk_url 必须是 https:// 开头的 URL"; exit 1
+          fi
+          if ! grep -Eq '^[A-Za-z0-9._-]+$' <<< "${ARCH_NAME}"; then
+            echo "::error::arch_name 含非法字符: ${ARCH_NAME}"; exit 1
+          fi
+          if ! grep -Eq '^[A-Za-z0-9._/-]+$' <<< "${SOURCE_BRANCH}"; then
+            echo "::error::source_branch 含非法字符: ${SOURCE_BRANCH}"; exit 1
+          fi
+
+          # feeds_conf：每行 "<名称> <url>"，名称只允许安全字符，url 必须 https
+          while IFS= read -r line; do
+            line="$(echo "${line}" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+            [ -z "${line}" ] && continue
+            if ! grep -Eq '^[A-Za-z0-9_]+ https://[^[:space:]]+$' <<< "${line}"; then
+              echo "::error::feeds_conf 非法行: [ ${line} ]（期望 <名称> https://<url>）"; exit 1
+            fi
+          done <<< "${FEEDS_CONF}"
+
+          # pre_build_env：每行 KEY=VALUE，KEY 只允许大写字母/数字/下划线
+          while IFS= read -r line; do
+            line="$(echo "${line}" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+            [ -z "${line}" ] && continue
+            if ! grep -Eq '^[A-Z_][A-Z0-9_]*=.*$' <<< "${line}"; then
+              echo "::error::pre_build_env 非法行: [ ${line} ]（期望 KEY=VALUE）"; exit 1
+            fi
+          done <<< "${PRE_BUILD_ENV}"
+
+          # 包名 / 目标名只允许字母、数字、下划线、连字符
+          # 这里需要按空白拆分成多个 token，故意不加引号
+          # shellcheck disable=SC2086
+          for name in ${COMPILE_TARGETS} ${COLLECT_PREFIXES//,/ }; do
+            if ! grep -Eq '^[A-Za-z0-9_-]+$' <<< "${name}"; then
+              echo "::error::包名/前缀含非法字符: ${name}"; exit 1
+            fi
+          done
+
+          echo "输入校验通过: ${PLUGIN_NAME} / ${ARCH_NAME} / 分支 ${SOURCE_BRANCH}"
+
+      - name: 3. 计算 SDK 缓存标识
+        id: sdk
+        run: |
+          set -euo pipefail
+          # 用 SDK 文件名（含版本、gcc 版本）做哈希：不同版本不会共用 dl 缓存。
+          SDK_BASENAME="$(basename "${SDK_URL}")"
+          SDK_KEY="$(printf '%s' "${SDK_BASENAME}" | sha256sum | cut -c1-12)"
+          echo "key=${SDK_KEY}" >> "${GITHUB_OUTPUT}"
+          echo "SDK 文件: ${SDK_BASENAME} -> 缓存标识 ${SDK_KEY}"
+
+      - name: 4. 生成时间戳（UTC，精确到秒）
+        run: |
+          set -euo pipefail
+          echo "TAG_DATE=$(date -u +'%Y.%m.%d-%H%M%S')" >> "${GITHUB_ENV}"
+
+      - name: 5. 安装编译依赖
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
+            gettext git libncurses5-dev libssl-dev python3-setuptools rsync swig \
+            unzip zlib1g-dev file wget curl zstd
+
+      - name: 6. 恢复源码缓存
+        if: ${{ inputs.use_cache }}
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: sdk_dir/dl
+          # key 里只放 SDK 标识和本工作流文件，不再用 '**/*.yml' 这种全仓库哈希。
+          key: ${{ runner.os }}-openwrt-dl-${{ inputs.arch_name }}-${{ steps.sdk.outputs.key }}-${{ hashFiles('.github/workflows/build-plugin.yml') }}
+          restore-keys: |
+            ${{ runner.os }}-openwrt-dl-${{ inputs.arch_name }}-${{ steps.sdk.outputs.key }}-
+
+      - name: 7. 下载并解压 OpenWrt SDK
+        run: |
+          set -euo pipefail
+          echo "Downloading SDK..."
+          wget -q -O sdk.tar.zst "${SDK_URL}"
+          ls -lh sdk.tar.zst
+
+          echo "Extracting SDK..."
+          # 关键：缓存恢复出来的 sdk_dir/dl 不能被 rm -rf 或 tar 覆盖掉。
+          # 先解到临时目录，再把 dl 挪回来，最后替换 sdk_dir。
+          rm -rf sdk_dir.new
+          mkdir -p sdk_dir.new
+          tar -I zstd -xf sdk.tar.zst -C sdk_dir.new --strip-components=1
+
+          if [ -d sdk_dir/dl ]; then
+            rm -rf sdk_dir.new/dl
+            mv sdk_dir/dl sdk_dir.new/dl
+          fi
+          rm -rf sdk_dir
+          mv sdk_dir.new sdk_dir
+          rm -f sdk.tar.zst
+          echo "SDK 已解压，缓存目录内容: $(ls sdk_dir/dl 2>/dev/null | wc -l) 个文件"
+
+      - name: 8. 写入 feeds
+        working-directory: ./sdk_dir
+        run: |
+          set -euo pipefail
+          while IFS= read -r line; do
+            line="$(echo "${line}" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+            [ -z "${line}" ] && continue
+            read -r feed_name feed_url <<< "${line}"
+            echo "src-git ${feed_name} ${feed_url};${SOURCE_BRANCH}" >> feeds.conf.default
+          done <<< "${FEEDS_CONF}"
+          echo "==== feeds.conf.default ===="
+          cat feeds.conf.default
+
+      - name: 9. 更新并安装 feeds
+        working-directory: ./sdk_dir
+        run: |
+          set -euo pipefail
+          ./scripts/feeds update -a
+          bash -euo pipefail -c "${FEEDS_INSTALL_CMD}"
+
+      - name: 10. 编译前准备（替换工具链等）
+        working-directory: ./sdk_dir
+        run: |
+          set -euo pipefail
+          if [ -n "${PRE_BUILD_ENV}" ]; then
+            while IFS= read -r line; do
+              line="$(echo "${line}" | tr -d '\r')"
+              [ -z "${line}" ] && continue
+              echo "${line}" >> "${GITHUB_ENV}"
+              # 同一 step 内后续脚本也要能用到这些变量（GITHUB_ENV 只对后续 step 生效）
+              export "${line}"
+            done <<< "${PRE_BUILD_ENV}"
+          fi
+          if [ -n "${PRE_BUILD_SCRIPT}" ]; then
+            echo "执行 pre_build_script ..."
+            bash -euo pipefail -c "${PRE_BUILD_SCRIPT}"
+          else
+            echo "无 pre_build_script，跳过"
+          fi
+
+      - name: 11. 生成 defconfig
+        working-directory: ./sdk_dir
+        run: |
+          set -euo pipefail
+          : > .config
+          printf '%s\n' "${DEFCONFIG}" >> .config
+          make defconfig
+          echo "==== 关键配置 ===="
+          grep -E 'CONFIG_LUCI_LANG|CONFIG_PACKAGE_(luci-app|luci-i18n|xray|mihomo)' .config || true
+
+      - name: 12. 编译插件
+        working-directory: ./sdk_dir
+        run: |
+          set -euo pipefail
+          # 包可能在 package/feeds/<feed>/<pkg>，也可能在 package/<pkg>。
+          # 逐个目标先解析路径，找不到就明确报错，而不是让 make 空跑。
+          compile_one() {
+            local pkg="$1"
+            local -a candidates=()
+            while IFS= read -r dir; do
+              [ -z "${dir}" ] && continue
+              candidates+=("${dir#./}")
+            done < <(find package/feeds -mindepth 2 -maxdepth 2 -xtype d -name "${pkg}" 2>/dev/null | sort)
+            if [ -d "package/${pkg}" ]; then
+              candidates+=("package/${pkg}")
+            fi
+            if [ ${#candidates[@]} -eq 0 ]; then
+              echo "::error::在 package/feeds/*/ 和 package/ 下都找不到包 [ ${pkg} ]"
+              echo "---- package/feeds 目录 ----"
+              find package/feeds -mindepth 1 -maxdepth 2 -xtype d | sort | head -n 80 || true
+              exit 1
+            fi
+            local target="${candidates[0]}"
+            echo "---- 编译 ${pkg}（${target}）----"
+            if ! make "${target}/compile" -j"$(nproc)"; then
+              echo "::warning::多核编译 ${pkg} 失败，改为单线程 V=s 重试"
+              make "${target}/compile" -j1 V=s
+            fi
+          }
+          # 目标列表按空白拆分，故意不加引号
+          # shellcheck disable=SC2086
+          for target in ${COMPILE_TARGETS}; do
+            compile_one "${target}"
+          done
+
+      - name: 13. 收集产物并校验必需包
+        run: |
+          set -euo pipefail
+          rm -rf output_apk
+          mkdir -p output_apk
+
+          # 两条线取并集：
+          #   A. 按 feed 名：只保留对应 feed 目录下的包；
+          #   B. 按包名前缀：捕获 feed 名不同、但确实是插件依赖的包
+          #      （例如 SDK 自带的 xray-core / mihomo）。
+          collect_file() {
+            local f="$1"
+            local base
+            base="$(basename "${f}")"
+            if [ -f "output_apk/${base}" ] && ! cmp -s "${f}" "output_apk/${base}"; then
+              echo "::error::产物冲突：[ ${base} ] 同名但内容不同"
+              exit 1
+            fi
+            cp -f "${f}" "output_apk/${base}"
+          }
+
+          IFS=',' read -ra FEEDS <<< "${COLLECT_FEEDS}"
+          for feed in "${FEEDS[@]}"; do
+            [ -z "${feed}" ] && continue
+            while IFS= read -r f; do
+              [ -z "${f}" ] && continue
+              collect_file "${f}"
+            done < <(find sdk_dir/bin/packages -type f -path "*/${feed}/*" \( -name '*.apk' -o -name '*.ipk' \) 2>/dev/null | sort)
+          done
+
+          IFS=',' read -ra PREFIXES <<< "${COLLECT_PREFIXES}"
+          for prefix in "${PREFIXES[@]}"; do
+            [ -z "${prefix}" ] && continue
+            while IFS= read -r f; do
+              [ -z "${f}" ] && continue
+              collect_file "${f}"
+            done < <(find sdk_dir/bin/packages -type f \( -name "${prefix}*.apk" -o -name "${prefix}*.ipk" \) 2>/dev/null | sort)
+          done
+
+          COUNT="$(find output_apk -maxdepth 1 -type f | wc -l)"
+          if [ "${COUNT}" -eq 0 ]; then
+            echo "::error::没有收集到任何 apk/ipk，编译产物目录结构可能变了"
+            echo "---- sdk_dir/bin/packages 结构 ----"
+            find sdk_dir/bin/packages -maxdepth 3 -type d 2>/dev/null | sort | head -n 80 || true
+            exit 1
+          fi
+
+          # 必需包断言：缺包就直接失败，绝不发布一个不完整的 Release。
+          IFS=',' read -ra REQUIRED <<< "${REQUIRED_PACKAGES}"
+          MISSING=()
+          for pkg in "${REQUIRED[@]}"; do
+            [ -z "${pkg}" ] && continue
+            if [ -z "$(find output_apk -maxdepth 1 -type f \( -name "${pkg}-*.apk" -o -name "${pkg}_*.ipk" -o -name "${pkg}.ipk" \) -print -quit)" ]; then
+              MISSING+=("${pkg}")
+            fi
+          done
+          if [ ${#MISSING[@]} -gt 0 ]; then
+            echo "::error::缺少必需包: ${MISSING[*]}"
+            echo "---- 已收集的产物 ----"
+            ls -lh output_apk || true
+            exit 1
+          fi
+
+          echo "已收集 ${COUNT} 个产物："
+          ls -lh output_apk
+
+      - name: 14. 上传构建产物 (artifact)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ inputs.plugin_name }}-${{ inputs.arch_name }}-apk
+          path: output_apk/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: 15. 发布到 GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          # tag 与 build-n1.yml 的约定一致：<插件名>-<架构>-<UTC 时间戳>
+          tag_name: ${{ inputs.plugin_name }}-${{ inputs.arch_name }}-${{ env.TAG_DATE }}
+          name: 🚀 ${{ inputs.plugin_name }} (${{ inputs.arch_name }}) - ${{ env.TAG_DATE }}
+          files: output_apk/*
+          body: ${{ inputs.release_body }}
+          token: ${{ secrets.GITHUB_TOKEN }}

@@ -1,0 +1,81 @@
+name: Lint 工作流与脚本
+
+# 对 .github/workflows/*.yml 做 actionlint，对 .github/scripts/*.sh 做 shellcheck。
+# 目的：让 YAML 语法错误、表达式写错、shell 变量未加引号等问题在合并前暴露，
+# 而不是等到 Actions 运行几分钟后才失败。
+on:
+  push:
+    paths:
+      - '.github/**'
+  pull_request:
+    paths:
+      - '.github/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lint-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  actionlint:
+    name: actionlint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: '安装 shellcheck（actionlint 会调用它检查 run 块）'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck
+
+      - name: 下载并运行 actionlint
+        run: |
+          set -euo pipefail
+          ACTIONLINT_VERSION="1.7.7"
+          curl -fsSL -o /tmp/actionlint.tar.gz \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          tar -xzf /tmp/actionlint.tar.gz -C /tmp actionlint
+          sudo install -m 0755 /tmp/actionlint /usr/local/bin/actionlint
+          actionlint -version
+          actionlint -color
+
+  shellcheck:
+    name: shellcheck
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: 安装 shellcheck
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck
+
+      - name: 检查脚本
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          scripts=(.github/scripts/*.sh)
+          if [ ${#scripts[@]} -eq 0 ]; then
+            echo "::error::.github/scripts 下没有 .sh 脚本"
+            exit 1
+          fi
+          for s in "${scripts[@]}"; do
+            echo "---- ${s} ----"
+            bash -n "${s}"
+            shellcheck -S warning -x "${s}"
+          done

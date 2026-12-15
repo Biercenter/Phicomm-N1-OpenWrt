@@ -23,17 +23,47 @@ on:
         required: false
         type: boolean
         default: true
+      ophub_ref:
+        description: 'ophub/amlogic-s9xxx-openwrt 的分支或 commit'
+        required: false
+        default: 'main'
+        type: string
+      kernel_version:
+        description: '内核版本 (6.12.y 或 6.18.y)'
+        required: false
+        default: '6.18.y'
+        type: string
+      default_ip:
+        description: '固件默认管理 IP'
+        required: false
+        default: '192.168.100.1'
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-n1-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ubuntu-24.04
-    # 授予发布 Release 所需的权限
-    permissions:
-      contents: write
+    timeout-minutes: 180
+
+    env:
+      OPENWRT_VERSION: ${{ inputs.openwrt_version }}
+      WITH_PASSWALL: ${{ inputs.with_passwall }}
+      WITH_SSR_PLUS: ${{ inputs.with_ssr_plus }}
+      WITH_ZEROTIER: ${{ inputs.with_zerotier }}
+      OPHUB_REF: ${{ inputs.ophub_ref }}
+      KERNEL_VERSION: ${{ inputs.kernel_version }}
+      DEFAULT_IP: ${{ inputs.default_ip }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
     steps:
       - name: 1. 释放磁盘空间
-        uses: jlumbroso/free-disk-space@main
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
         with:
           tool-cache: true
           android: true
@@ -43,26 +73,74 @@ jobs:
           docker-images: true
           swap-storage: true
 
-      - name: 2. 克隆源码与安装依赖
+      - name: 2. 校验输入
         run: |
-          echo "==== 正在克隆 ophub 仓库 ===="
-          git clone --depth 1 https://github.com/ophub/amlogic-s9xxx-openwrt.git
+          set -euo pipefail
+
+          case "${KERNEL_VERSION}" in
+            6.12.y|6.18.y) ;;
+            *) echo "::error::kernel_version 只支持 6.12.y / 6.18.y，当前: ${KERNEL_VERSION}"; exit 1 ;;
+          esac
+
+          if ! grep -Eq '^[0-9]+(\.[0-9]+){1,3}$' <<< "${OPENWRT_VERSION}"; then
+            echo "::error::openwrt_version 格式非法: ${OPENWRT_VERSION}"; exit 1
+          fi
+
+          if ! grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' <<< "${DEFAULT_IP}"; then
+            echo "::error::default_ip 格式非法: ${DEFAULT_IP}"; exit 1
+          fi
+          IFS='.' read -r -a OCTETS <<< "${DEFAULT_IP}"
+          for o in "${OCTETS[@]}"; do
+            if [ $((10#${o})) -gt 255 ]; then
+              echo "::error::default_ip 每段必须在 0-255: ${DEFAULT_IP}"; exit 1
+            fi
+          done
+
+          if ! grep -Eq '^[A-Za-z0-9][A-Za-z0-9._/-]*$' <<< "${OPHUB_REF}"; then
+            echo "::error::ophub_ref 含非法字符: ${OPHUB_REF}"; exit 1
+          fi
+
+          echo "输入校验通过: OpenWrt ${OPENWRT_VERSION} / 内核 ${KERNEL_VERSION} / IP ${DEFAULT_IP} / ophub@${OPHUB_REF}"
+
+      - name: 3. 检出本仓库
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: 4. 克隆 ophub 仓库并安装依赖
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -euo pipefail
+          echo "==== 正在克隆 ophub 仓库 (${OPHUB_REF}) ===="
+          git init amlogic-s9xxx-openwrt
           cd amlogic-s9xxx-openwrt
-          
+          git remote add origin https://github.com/ophub/amlogic-s9xxx-openwrt.git
+          git fetch --depth 1 origin "${OPHUB_REF}"
+          git checkout --detach FETCH_HEAD
+          OPHUB_COMMIT="$(git rev-parse HEAD)"
+          echo "OPHUB_COMMIT=${OPHUB_COMMIT}" >> "${GITHUB_ENV}"
+          echo "ophub commit: ${OPHUB_COMMIT}"
+
           echo "==== 正在安装 Ubuntu 24.04 编译环境依赖 ===="
           sudo apt-get update -y
-          sudo apt-get install -y $(cat make-openwrt/scripts/ubuntu2404-make-openwrt-depends)
+          xargs -r sudo apt-get install -y < make-openwrt/scripts/ubuntu2404-make-openwrt-depends
           sudo apt-get clean
 
-      - name: 3. 动态配置插件列表
+      - name: 5. 动态配置插件列表
         working-directory: amlogic-s9xxx-openwrt
         run: |
+          set -euo pipefail
           echo "==== 正在根据用户选择配置插件 ===="
           CONFIG_FILE="config/imagebuilder/config"
-          
+          if [ ! -f "${CONFIG_FILE}" ]; then
+            echo "::error::找不到 ${CONFIG_FILE}，上游结构可能已变化"; exit 1
+          fi
+
           # 注释掉默认的包配置，由我们后面动态添加
-          sed -i 's/^CONFIG_PACKAGE/# &/' $CONFIG_FILE
-          
+          sed -i 's/^CONFIG_PACKAGE/# &/' "${CONFIG_FILE}"
+
           # 基础必须包
           {
             echo "CONFIG_PACKAGE_luci-i18n-package-manager-zh-cn=y"
@@ -74,120 +152,206 @@ jobs:
             echo "CONFIG_PACKAGE_luci-i18n-acme-zh-cn=y"
             echo "CONFIG_PACKAGE_acme-acmesh-dnsapi=y"
             echo "CONFIG_PACKAGE_sshpass=y"
-          } >> $CONFIG_FILE
+          } >> "${CONFIG_FILE}"
 
           # 根据 Actions 页面勾选情况添加插件
-          if [ "${{ github.event.inputs.with_passwall }}" == "true" ]; then
-            echo "CONFIG_PACKAGE_luci-app-passwall=y" >> $CONFIG_FILE
-            echo "CONFIG_PACKAGE_luci-i18n-passwall-zh-cn=y" >> $CONFIG_FILE
+          if [ "${WITH_PASSWALL}" = "true" ]; then
+            echo "CONFIG_PACKAGE_luci-app-passwall=y" >> "${CONFIG_FILE}"
+            echo "CONFIG_PACKAGE_luci-i18n-passwall-zh-cn=y" >> "${CONFIG_FILE}"
           fi
 
-          if [ "${{ github.event.inputs.with_ssr_plus }}" == "true" ]; then
-            echo "CONFIG_PACKAGE_luci-app-ssr-plus=y" >> $CONFIG_FILE
-            echo "CONFIG_PACKAGE_luci-i18n-ssr-plus-zh-cn=y" >> $CONFIG_FILE
-            echo "CONFIG_PACKAGE_xray-core=y" >> $CONFIG_FILE
-            echo "CONFIG_PACKAGE_mihomo=y" >> $CONFIG_FILE
+          if [ "${WITH_SSR_PLUS}" = "true" ]; then
+            echo "CONFIG_PACKAGE_luci-app-ssr-plus=y" >> "${CONFIG_FILE}"
+            echo "CONFIG_PACKAGE_luci-i18n-ssr-plus-zh-cn=y" >> "${CONFIG_FILE}"
+            echo "CONFIG_PACKAGE_xray-core=y" >> "${CONFIG_FILE}"
+            echo "CONFIG_PACKAGE_mihomo=y" >> "${CONFIG_FILE}"
           fi
 
-          if [ "${{ github.event.inputs.with_zerotier }}" == "true" ]; then
-            echo "CONFIG_PACKAGE_luci-app-zerotier=y" >> $CONFIG_FILE
-            echo "CONFIG_PACKAGE_luci-i18n-zerotier-zh-cn=y" >> $CONFIG_FILE
+          if [ "${WITH_ZEROTIER}" = "true" ]; then
+            echo "CONFIG_PACKAGE_luci-app-zerotier=y" >> "${CONFIG_FILE}"
+            echo "CONFIG_PACKAGE_luci-i18n-zerotier-zh-cn=y" >> "${CONFIG_FILE}"
           fi
 
-          echo "==== 移除多余服务(Docker/TTYD)并精简脚本 ===="
-          sed -i -E 's/\b(docker(-compose)?|dockerd)\b\s*//g' config/imagebuilder/imagebuilder.sh
-          sed -i 's/tini ttyd tune2fs/tini tune2fs/g' config/imagebuilder/imagebuilder.sh
-
-      - name: 4. 注入插件自动化下载逻辑
-        working-directory: amlogic-s9xxx-openwrt
-        run: |
-          # 构建需要下载的插件数组
-          SELECTED_PLUGINS=()
-          [ "${{ github.event.inputs.with_zerotier }}" == "true" ] && SELECTED_PLUGINS+=("ZeroTier")
-          [ "${{ github.event.inputs.with_ssr_plus }}" == "true" ] && SELECTED_PLUGINS+=("SSR-Plus")
-          [ "${{ github.event.inputs.with_passwall }}" == "true" ] && SELECTED_PLUGINS+=("Passwall")
-
-          # 将数组转为字符串形式存入脚本
-          PLUGIN_LIST_STR=$(printf '"%s" ' "${SELECTED_PLUGINS[@]}")
-
-          cat > /tmp/insert_code.txt << EOF
-          PLUGINS=($PLUGIN_LIST_STR)
-          for NAME in "\${PLUGINS[@]}"; do
-              echo "-----------------------------------------------"
-              echo "正在搜索 \$NAME (armsr-armv8) 的【最新】发布版本..."
-              DOWNLOAD_URLS=\$(curl -s https://api.github.com/repos/Biercenter/Phicomm-N1-OpenWrt/releases | \\
-              python3 -c "
-          import sys, json
-          data = json.load(sys.stdin)
-          for release in data:
-              # 由于 GitHub API 默认按时间倒序排列，第一个匹配到的即为最新版本
-              if '\$NAME' in release['name'] and 'armsr-armv8' in release['name']:
-                  for asset in release['assets']:
-                      if asset['name'].endswith('.apk'):
-                          print(asset['browser_download_url'])
-                  # 核心拦截逻辑：找到最新版本后，使用 break 立即跳出外层循环，忽略旧版本
-                  break
-              ")
-              if [ -z "\$DOWNLOAD_URLS" ]; then
-                  echo "❌ 未找到 \$NAME (armsr-armv8) 的相关 apk 文件。"
-              else
-                  echo "✅ 成功锁定 \$NAME (armsr-armv8) 最新版本，开始下载..."
-                  echo "\$DOWNLOAD_URLS" | xargs -n 1 wget -q --show-progress -nc
-              fi
+          # 断言关键配置已写入
+          for pkg in luci-i18n-package-manager-zh-cn kmod-nft-tproxy; do
+            if ! grep -qF "CONFIG_PACKAGE_${pkg}=y" "${CONFIG_FILE}"; then
+              echo "::error::配置文件中缺少 ${pkg}"; exit 1
+            fi
           done
-          EOF
-          
-          # 将下载逻辑插入到 imagebuilder.sh 脚本的对应位置
-          sed -i '/Download other luci-app-xxx/r /tmp/insert_code.txt' config/imagebuilder/imagebuilder.sh
-          rm /tmp/insert_code.txt
+          echo "已写入 $(grep -c '^CONFIG_PACKAGE_' "${CONFIG_FILE}") 条包配置"
 
-      - name: 5. 配置自定义启动脚本 (UCI Defaults)
+      - name: 6. 精简上游 imagebuilder 脚本
         working-directory: amlogic-s9xxx-openwrt
         run: |
+          set -euo pipefail
+          # 移除 Docker / TTYD 包并禁用上游匿名 GitHub API 调用（见脚本头部注释）
+          bash "${GITHUB_WORKSPACE}/.github/scripts/patch-upstream-imagebuilder.sh" config/imagebuilder/imagebuilder.sh
+
+      - name: 7. 下载插件 apk
+        run: |
+          set -euo pipefail
+          mkdir -p "${GITHUB_WORKSPACE}/plugin-apks"
+          echo "==== 下载 ophub/luci-app-amlogic ===="
+          bash "${GITHUB_WORKSPACE}/.github/scripts/fetch-amlogic-apk.sh" "${GITHUB_WORKSPACE}/plugin-apks"
+
+          PLUGINS=()
+          if [ "${WITH_ZEROTIER}" = "true" ]; then PLUGINS+=("ZeroTier"); fi
+          if [ "${WITH_SSR_PLUS}" = "true" ]; then PLUGINS+=("SSR-Plus"); fi
+          if [ "${WITH_PASSWALL}" = "true" ]; then PLUGINS+=("Passwall"); fi
+
+          if [ ${#PLUGINS[@]} -gt 0 ]; then
+            echo "==== 下载插件: ${PLUGINS[*]} ===="
+            bash "${GITHUB_WORKSPACE}/.github/scripts/fetch-plugin-apks.sh" \
+              "${GITHUB_REPOSITORY}" "${GITHUB_WORKSPACE}/plugin-apks" "${PLUGINS[@]}"
+          fi
+
+          echo "==== 已下载的 apk ===="
+          ls -lh "${GITHUB_WORKSPACE}/plugin-apks"
+          for pkg in luci-app-amlogic luci-i18n-amlogic-zh-cn; do
+            if [ -z "$(find "${GITHUB_WORKSPACE}/plugin-apks" -maxdepth 1 -name "${pkg}-*.apk" -print -quit)" ]; then
+              echo "::error::缺少 amlogic 必需包 ${pkg}"; exit 1
+            fi
+          done
+
+      - name: 8. 把 apk 复制逻辑注入 imagebuilder.sh
+        working-directory: amlogic-s9xxx-openwrt
+        run: |
+          set -euo pipefail
+          SH="config/imagebuilder/imagebuilder.sh"
+          ANCHOR='# Download other luci-app-xxx'
+          if ! grep -qF "${ANCHOR}" "${SH}"; then
+            echo "::error::在 ${SH} 中找不到注入锚点 [ ${ANCHOR} ]，上游结构可能已变化"; exit 1
+          fi
+
+          # 在锚点后插入一段「把预下载的 apk 复制到当前工作目录」的脚本。
+          # 展开 ${GITHUB_WORKSPACE}，运行时变量用 \$ 转义。
+          cat > /tmp/inject-apk-copy.sh <<EOF
+          count=0
+          for f in "${GITHUB_WORKSPACE}/plugin-apks/"*.apk; do
+            [ -e "\$f" ] || continue
+            cp -f "\$f" ./ && count=\$((count + 1))
+          done
+          if [ "\$count" -eq 0 ]; then
+            echo "::error::没有可注入的插件 apk" >&2
+            exit 1
+          fi
+          echo "已注入 \$count 个插件 apk"
+          EOF
+
+          sed -i "\|${ANCHOR}|r /tmp/inject-apk-copy.sh" "${SH}"
+          rm -f /tmp/inject-apk-copy.sh
+
+          if ! grep -qF 'plugin-apks' "${SH}"; then
+            echo "::error::apk 复制逻辑未成功注入 ${SH}"; exit 1
+          fi
+          echo "注入完成"
+
+      - name: 9. 配置自定义启动脚本 (UCI Defaults)
+        working-directory: amlogic-s9xxx-openwrt
+        run: |
+          set -euo pipefail
           echo "==== 正在添加自定义初次启动设置 ===="
           mkdir -p config/imagebuilder/files/etc/uci-defaults/
           cat > config/imagebuilder/files/etc/uci-defaults/zzz-custom-settings << 'EOF'
-          # 这里可以放置你初次开机想执行的命令
-          cd /mnt/mmcblk2p4/uci-set/
-          [ -f "./full.sh" ] && chmod +x ./full.sh && ./full.sh
+          #!/bin/sh
+          # 首次开机时执行用户放在 /mnt/mmcblk2p4/uci-set/full.sh 的自定义设置。
+          SET_DIR=/mnt/mmcblk2p4/uci-set
+          if [ -d "${SET_DIR}" ]; then
+            cd "${SET_DIR}" || exit 0
+            if [ -f "./full.sh" ]; then
+              chmod +x ./full.sh || true
+              ./full.sh || echo "zzz-custom-settings: full.sh 执行失败"
+            else
+              echo "zzz-custom-settings: 未找到 full.sh，跳过"
+            fi
+          else
+            echo "zzz-custom-settings: 未找到 ${SET_DIR}，跳过"
+          fi
+          exit 0
           EOF
           chmod +x config/imagebuilder/files/etc/uci-defaults/zzz-custom-settings
+          sh -n config/imagebuilder/files/etc/uci-defaults/zzz-custom-settings
 
-      - name: 6. 编译 RootFS 根文件系统
+      - name: 10. 编译 RootFS 根文件系统
         working-directory: amlogic-s9xxx-openwrt
         run: |
+          set -euo pipefail
           echo "==== 正在通过 ImageBuilder 制作 RootFS ===="
-          # 使用用户输入的版本号，默认为 25.12.4
-          sudo ./config/imagebuilder/imagebuilder.sh openwrt:${{ github.event.inputs.openwrt_version }}
+          sudo ./config/imagebuilder/imagebuilder.sh "openwrt:${OPENWRT_VERSION}"
+          if [ -z "$(find output -maxdepth 1 -name '*rootfs.tar.gz' -print -quit)" ]; then
+            echo "::error::imagebuilder 未生成 rootfs.tar.gz"
+            find output -maxdepth 2 -type f | head -n 50 || true
+            exit 1
+          fi
 
-      - name: 7. 打包成 Amlogic 写入镜像 (.img.gz)
+      - name: 11. 打包成 Amlogic 写入镜像 (.img.gz)
         working-directory: amlogic-s9xxx-openwrt
         run: |
+          set -euo pipefail
           echo "==== 正在打包 s905d 专用固件 ===="
           mkdir -p openwrt-armsr/
-          # 移动生成的 rootfs 到指定目录供 remake 使用
-          sudo mv output/openwrt-*-rootfs.tar.gz openwrt-armsr/openwrt-armsr-armv8-generic-rootfs.tar.gz
-          # 执行打包命令，指定内核 6.18.y 和默认 IP
-          sudo ./remake -b s905d -k 6.18.y -p 192.168.100.1
-          
-          echo "==== 编译完成，准备发布 ===="
-          # 设置一个环境变量存储当前日期，用于 Release 标签
-          echo "RELEASE_TAG=$(date +'%Y.%m.%d-%H%M')" >> $GITHUB_ENV
 
-      - name: 8. 发布到 GitHub Releases
-        uses: softprops/action-gh-release@v2
+          ROOTFS_COUNT="$(find output -maxdepth 1 -name '*rootfs.tar.gz' | wc -l)"
+          if [ "${ROOTFS_COUNT}" -gt 1 ]; then
+            echo "::warning::output 下有 ${ROOTFS_COUNT} 个 rootfs.tar.gz，取最新的一个"
+          fi
+          ROOTFS="$(find output -maxdepth 1 -name '*rootfs.tar.gz' -printf '%T@ %p\n' | sort -rn | head -n1 | cut -d' ' -f2- || true)"
+          if [ -z "${ROOTFS}" ] || [ ! -f "${ROOTFS}" ]; then
+            echo "::error::无法定位 rootfs.tar.gz"; exit 1
+          fi
+          echo "使用 rootfs: ${ROOTFS}"
+          sudo mv -f "${ROOTFS}" openwrt-armsr/openwrt-armsr-armv8-generic-rootfs.tar.gz
+
+          # 执行打包命令，指定内核与默认 IP
+          sudo ./remake -b s905d -k "${KERNEL_VERSION}" -p "${DEFAULT_IP}"
+
+          if [ -z "$(find openwrt/out -maxdepth 1 -name '*.img.gz' -print -quit)" ]; then
+            echo "::error::remake 未生成 .img.gz"
+            find openwrt -maxdepth 3 -type f | head -n 50 || true
+            exit 1
+          fi
+          ls -lh openwrt/out/*.img.gz
+
+          echo "==== 编译完成，准备发布 ===="
+          echo "RELEASE_TAG=$(date -u +'%Y.%m.%d-%H%M%S')" >> "${GITHUB_ENV}"
+
+      - name: 12. 生成 Release 说明
+        run: |
+          set -euo pipefail
+          mark() { if [ "$1" = "true" ]; then printf '✔'; else printf '❌'; fi; }
+          cat > /tmp/release-body.md <<EOF
+          ## 固件信息
+          - **设备型号**: Amlogic s905d (Phicomm N1)
+          - **OpenWrt 版本**: ${OPENWRT_VERSION}
+          - **内核版本**: ${KERNEL_VERSION}
+          - **默认 IP**: ${DEFAULT_IP}
+          - **ophub 源码**: ${OPHUB_REF} @ ${OPHUB_COMMIT}
+          - **编译时间**: ${RELEASE_TAG}
+          - **集成插件状态**:
+            - Passwall: $(mark "${WITH_PASSWALL}")
+            - SSR-Plus: $(mark "${WITH_SSR_PLUS}")
+            - ZeroTier: $(mark "${WITH_ZEROTIER}")
+
+          **注意**：下载下方的 \`.img.gz\` 文件后解压烧录即可。
+          EOF
+          cat /tmp/release-body.md
+
+      - name: 13. 上传固件产物 (artifact)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: n1-firmware-${{ github.run_number }}
+          path: |
+            amlogic-s9xxx-openwrt/openwrt/out/*.img.gz
+            amlogic-s9xxx-openwrt/output/config
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: 14. 发布到 GitHub Releases
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: openwrt_official_amlogic_s905d_${{ env.RELEASE_TAG }}
           name: OpenWrt 固件 - Amlogic s905d (${{ env.RELEASE_TAG }})
-          body: |
-            ## 固件信息
-            - 设备型号: Amlogic s905d
-            - OpenWrt 版本: ${{ github.event.inputs.openwrt_version }}
-            - 编译时间: ${{ env.RELEASE_TAG }}
-            - 集成插件状态:
-              - Passwall: ${{ github.event.inputs.with_passwall == 'true' && '✔' || '❌' }}
-              - SSR-Plus: ${{ github.event.inputs.with_ssr_plus == 'true' && '✔' || '❌' }}
-              - ZeroTier: ${{ github.event.inputs.with_zerotier == 'true' && '✔' || '❌' }}
-            **注意**：下载下方的 `.img.gz` 文件后解压烧录即可。
+          body_path: /tmp/release-body.md
           files: amlogic-s9xxx-openwrt/openwrt/out/*.img.gz
           token: ${{ secrets.GITHUB_TOKEN }}
