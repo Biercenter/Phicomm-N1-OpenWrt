@@ -226,7 +226,7 @@ jobs:
           rm -rf sdk_dir
           mv sdk_dir.new sdk_dir
           rm -f sdk.tar.zst
-          echo "SDK 已解压，缓存目录内容: $(ls sdk_dir/dl 2>/dev/null | wc -l) 个文件"
+          echo "SDK 已解压，缓存目录内容: $(find sdk_dir/dl -mindepth 1 -maxdepth 1 2>/dev/null | wc -l) 个文件"
 
       - name: 8. 写入 feeds
         working-directory: ./sdk_dir
@@ -258,6 +258,8 @@ jobs:
               [ -z "${line}" ] && continue
               echo "${line}" >> "${GITHUB_ENV}"
               # 同一 step 内后续脚本也要能用到这些变量（GITHUB_ENV 只对后续 step 生效）
+              # 这里需要按 KEY=VALUE 动态 export，所以不能直接写 export "${line}"
+              # shellcheck disable=SC2163
               export "${line}"
             done <<< "${PRE_BUILD_ENV}"
           fi

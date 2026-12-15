@@ -155,22 +155,24 @@ jobs:
           } >> "${CONFIG_FILE}"
 
           # 根据 Actions 页面勾选情况添加插件
-          if [ "${WITH_PASSWALL}" = "true" ]; then
-            echo "CONFIG_PACKAGE_luci-app-passwall=y" >> "${CONFIG_FILE}"
-            echo "CONFIG_PACKAGE_luci-i18n-passwall-zh-cn=y" >> "${CONFIG_FILE}"
-          fi
+          {
+            if [ "${WITH_PASSWALL}" = "true" ]; then
+              echo "CONFIG_PACKAGE_luci-app-passwall=y"
+              echo "CONFIG_PACKAGE_luci-i18n-passwall-zh-cn=y"
+            fi
 
-          if [ "${WITH_SSR_PLUS}" = "true" ]; then
-            echo "CONFIG_PACKAGE_luci-app-ssr-plus=y" >> "${CONFIG_FILE}"
-            echo "CONFIG_PACKAGE_luci-i18n-ssr-plus-zh-cn=y" >> "${CONFIG_FILE}"
-            echo "CONFIG_PACKAGE_xray-core=y" >> "${CONFIG_FILE}"
-            echo "CONFIG_PACKAGE_mihomo=y" >> "${CONFIG_FILE}"
-          fi
+            if [ "${WITH_SSR_PLUS}" = "true" ]; then
+              echo "CONFIG_PACKAGE_luci-app-ssr-plus=y"
+              echo "CONFIG_PACKAGE_luci-i18n-ssr-plus-zh-cn=y"
+              echo "CONFIG_PACKAGE_xray-core=y"
+              echo "CONFIG_PACKAGE_mihomo=y"
+            fi
 
-          if [ "${WITH_ZEROTIER}" = "true" ]; then
-            echo "CONFIG_PACKAGE_luci-app-zerotier=y" >> "${CONFIG_FILE}"
-            echo "CONFIG_PACKAGE_luci-i18n-zerotier-zh-cn=y" >> "${CONFIG_FILE}"
-          fi
+            if [ "${WITH_ZEROTIER}" = "true" ]; then
+              echo "CONFIG_PACKAGE_luci-app-zerotier=y"
+              echo "CONFIG_PACKAGE_luci-i18n-zerotier-zh-cn=y"
+            fi
+          } >> "${CONFIG_FILE}"
 
           # 断言关键配置已写入
           for pkg in luci-i18n-package-manager-zh-cn kmod-nft-tproxy; do
