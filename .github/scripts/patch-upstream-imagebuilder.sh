@@ -11,10 +11,8 @@
 #             upstream-check.yml 带该参数，用于提前发现上游改动。
 #
 # 【负责什么】
-#   1. 从上游 my_packages 包列表里移除 docker / docker-compose / dockerd 和
-#      ttyd（N1 的 eMMC 只有 8GB）。
-#      注意：containerd / runc 保留不动，移除它们会让固件体积比历史版本
-#      少约 35MB（325MB -> 291MB），与 12-12 正常固件不一致。
+#   1. 从上游 my_packages 包列表里移除 docker / docker-compose / dockerd、
+#      ttyd，以及只服务于 docker 的 containerd / runc（N1 的 eMMC 只有 8GB）。
 #   2. 禁用上游 custom_packages() 里两次匿名 curl 调 GitHub API 的调用；
 #      luci-app-amlogic 的两个包改由 fetch-amlogic-apk.sh 用带 token 的 gh CLI
 #      预下载。
@@ -84,6 +82,7 @@ remove_pkg() {
 # ---- 1. 包列表 ----
 remove_pkg "Docker 三件套" docker docker-compose dockerd
 remove_pkg "TTYD 网页终端" ttyd
+remove_pkg "容器运行时（只服务于 Docker）" containerd runc
 
 # ---- 2. 禁用上游的匿名 GitHub API 调用 ----
 # 上游原文是两行 curl，都形如 `curl -s ${amlogic_api}`。替换成 echo "{}"：
@@ -108,9 +107,9 @@ if grep -q 'curl.*amlogic_api' "${SH}"; then
   exit 1
 fi
 
-# 3b. 包列表里不该再有 docker 三件套 / ttyd。
+# 3b. 包列表里不该再有 docker 三件套 / ttyd / 容器运行时。
 BLOCK="$(sed -n "${START_LINE},${END_LINE}p" "${SH}")"
-if grep -qE '(^|[[:space:]])(docker|docker-compose|dockerd|ttyd)([[:space:]]|$)' <<< "${BLOCK}"; then
+if grep -qE '(^|[[:space:]])(docker|docker-compose|dockerd|ttyd|containerd|runc)([[:space:]]|$)' <<< "${BLOCK}"; then
   echo "::error::${SH} 的 my_packages 中仍残留应移除的包，替换未生效" >&2
   exit 1
 fi

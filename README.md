@@ -75,8 +75,6 @@ ImageBuilder + `remake`，为 **Phicomm N1（Amlogic s905d）** 制作 OpenWrt �
   静默什么都不做，现在会先检查锚点并断言注入成功。
 - **上游包列表**：旧版对整份 bash 源码跑正则，注释/变量名里的 docker 也会被删，
   且词序变化时静默失效；现在只在 `my_packages="..."` 块内删包名，匹配不到会告警。
-  只移除 `docker / docker-compose / dockerd` 和 `ttyd`，**保留 `containerd / runc`**
-  （移除它们会让固件体积少约 35MB，与历史正常版本 325MB 不一致）。
 - **下载校验**：`gh release download` 后校验文件大小与容器头（gzip `1f8b` 或
   APK v3 `ADB`），排除 HTML 错误页。
 
